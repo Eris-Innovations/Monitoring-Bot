@@ -1,0 +1,46 @@
+import { mongoose } from '../index.js';
+
+const { Schema } = mongoose;
+
+export const ACTIVITY_TYPES = [
+  'message_create',
+  'message_edit',
+  'message_delete',
+  'voice_join',
+  'voice_leave',
+  'voice_move',
+  'member_join',
+  'member_leave',
+  'member_update',
+  'role_update',
+  'nickname_change',
+  'reaction_add',
+  'reaction_remove',
+];
+
+const activityLogSchema = new Schema(
+  {
+    discordUserId: { type: String, required: true, trim: true },
+    guildId: { type: String, required: true, trim: true },
+    activityType: { type: String, required: true, enum: ACTIVITY_TYPES },
+
+    channelId: { type: String, trim: true, default: null },
+    channelName: { type: String, trim: true, default: null },
+
+    content: { type: String, maxlength: 4000, default: '' },
+    metadata: { type: Schema.Types.Mixed, default: {} },
+
+    timestamp: { type: Date, required: true, default: () => new Date() },
+  },
+  {
+    timestamps: { createdAt: true, updatedAt: false },
+    collection: 'activity_logs',
+  },
+);
+
+activityLogSchema.index({ discordUserId: 1, timestamp: -1 });
+activityLogSchema.index({ guildId: 1, timestamp: -1 });
+activityLogSchema.index({ activityType: 1, timestamp: -1 });
+
+export const ActivityLog =
+  mongoose.models.ActivityLog || mongoose.model('ActivityLog', activityLogSchema);

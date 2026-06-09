@@ -1,0 +1,2 @@
+Placeholder so the services/ folder is tracked. Monitoring services (uptime checks,
+metric pollers, alert dispatchers, etc.) will live here.
