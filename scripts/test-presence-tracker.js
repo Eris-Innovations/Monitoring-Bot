@@ -1,10 +1,15 @@
 import { connectDatabase, disconnectDatabase, mongoose } from '../src/database/index.js';
-import { PresenceLog } from '../src/database/models/index.js';
-import { PresenceTracker, buildTransition } from '../src/services/presenceTracker.js';
+import { ActivityLog, PresenceLog, UserMonitoring } from '../src/database/models/index.js';
+import {
+  PresenceTracker,
+  buildActivityLogEntry,
+  buildMonitoringUpdate,
+  buildTransition,
+} from '../src/services/presenceTracker.js';
 import { logger } from '../src/utils/logger.js';
 
 const SEEDED_GUILD = '000000000000000001';
-const MONITORED_USER = '100000000000000001'; // from scripts/seed.js (alice_test)
+const MONITORED_USER = '100000000000000001'; // alice_test from scripts/seed.js
 const UNMONITORED_USER = '999999999999999999';
 const BOT_USER = '888888888888888888';
 
@@ -22,11 +27,7 @@ function mockPresence({
     status,
     activities,
     clientStatus,
-    user: {
-      id: userId,
-      username: `mock_${userId.slice(-4)}`,
-      bot: isBot,
-    },
+    user: { id: userId, username: `mock_${userId.slice(-4)}`, bot: isBot },
   };
 }
 
@@ -42,15 +43,37 @@ function check(label, ok, details) {
   }
 }
 
-async function run() {
-  await connectDatabase();
-  const tracker = new PresenceTracker();
-
+async function resetMonitoredUser() {
+  await UserMonitoring.updateOne(
+    { discordUserId: MONITORED_USER, guildId: SEEDED_GUILD },
+    {
+      $set: {
+        currentStatus: null,
+        previousStatus: null,
+        lastSeenAt: null,
+        lastOnlineAt: null,
+        lastOfflineAt: null,
+        lastStatusChangeAt: null,
+        statusCounts: { online: 0, idle: 0, dnd: 0, offline: 0 },
+        totalTransitions: 0,
+      },
+    },
+  );
   await PresenceLog.deleteMany({
     discordUserId: { $in: [MONITORED_USER, UNMONITORED_USER, BOT_USER] },
   });
+  await ActivityLog.deleteMany({
+    discordUserId: { $in: [MONITORED_USER, UNMONITORED_USER, BOT_USER] },
+    activityType: 'presence_update',
+  });
+}
 
-  logger.info('--- Pure diff (buildTransition) ---');
+async function run() {
+  await connectDatabase();
+  const tracker = new PresenceTracker();
+  await resetMonitoredUser();
+
+  logger.info('--- Pure helpers ---');
   check(
     'identical status returns null',
     buildTransition({
@@ -74,7 +97,47 @@ async function run() {
     fresh?.previousStatus === null && fresh?.currentStatus === 'online',
   );
 
-  logger.info('--- End-to-end: each of the 4 status transitions persists ---');
+  const sampleTransition = {
+    discordUserId: 'u',
+    guildId: 'g',
+    currentStatus: 'online',
+    previousStatus: 'offline',
+    previousActivities: [],
+    currentActivities: [],
+    clientStatus: { desktop: 'online' },
+    isBot: false,
+    timestamp: new Date(),
+    username: 'someone',
+  };
+  const update = buildMonitoringUpdate(sampleTransition);
+  check(
+    'buildMonitoringUpdate sets lastOnlineAt for online transition',
+    update.$set.lastOnlineAt instanceof Date,
+  );
+  check(
+    'buildMonitoringUpdate does NOT set lastOfflineAt for online',
+    update.$set.lastOfflineAt === undefined,
+  );
+  check(
+    'buildMonitoringUpdate increments statusCounts.online',
+    update.$inc['statusCounts.online'] === 1 && update.$inc.totalTransitions === 1,
+  );
+  const offlineUpdate = buildMonitoringUpdate({ ...sampleTransition, currentStatus: 'offline' });
+  check(
+    'buildMonitoringUpdate sets lastOfflineAt for offline transition',
+    offlineUpdate.$set.lastOfflineAt instanceof Date &&
+      offlineUpdate.$set.lastOnlineAt === undefined,
+  );
+
+  const activityEntry = buildActivityLogEntry(sampleTransition);
+  check(
+    'buildActivityLogEntry produces presence_update row with metadata',
+    activityEntry.activityType === 'presence_update' &&
+      activityEntry.metadata.currentStatus === 'online' &&
+      activityEntry.content.includes('offline -> online'),
+  );
+
+  logger.info('--- End-to-end: each of the 4 status transitions writes to all 3 collections ---');
   const transitions = [
     { from: 'offline', to: 'online' },
     { from: 'online', to: 'idle' },
@@ -82,7 +145,7 @@ async function run() {
     { from: 'dnd', to: 'offline' },
   ];
   for (const { from, to } of transitions) {
-    const saved = await tracker.handle(
+    const result = await tracker.handle(
       { status: from, activities: [] },
       mockPresence({
         userId: MONITORED_USER,
@@ -91,29 +154,57 @@ async function run() {
         clientStatus: to === 'offline' ? {} : { desktop: to },
       }),
     );
-    check(`${from} -> ${to} persisted`, !!saved && saved.currentStatus === to, saved);
+    check(
+      `${from} -> ${to}: presence_log written`,
+      !!result?.presenceLog && result.presenceLog.currentStatus === to,
+    );
+    check(`${from} -> ${to}: monitoring record updated`, result?.monitoringUpdated === true);
+    check(
+      `${from} -> ${to}: activity_log written`,
+      !!result?.activityLog && result.activityLog.activityType === 'presence_update',
+    );
   }
 
-  logger.info('--- Filter: identical status does NOT persist ---');
-  const noopBefore = await PresenceLog.countDocuments({ discordUserId: MONITORED_USER });
-  await tracker.handle(
-    { status: 'online' },
-    mockPresence({ userId: MONITORED_USER, guildId: SEEDED_GUILD, status: 'online' }),
+  logger.info('--- Monitoring record reflects engine state ---');
+  const record = await UserMonitoring.findOne({
+    discordUserId: MONITORED_USER,
+    guildId: SEEDED_GUILD,
+  }).lean();
+  check('currentStatus = offline (last seen)', record?.currentStatus === 'offline');
+  check('previousStatus = dnd', record?.previousStatus === 'dnd');
+  check('lastSeenAt is set', record?.lastSeenAt instanceof Date);
+  check('lastStatusChangeAt is set', record?.lastStatusChangeAt instanceof Date);
+  check('lastOnlineAt is set (saw online during run)', record?.lastOnlineAt instanceof Date);
+  check('lastOfflineAt is set (saw offline during run)', record?.lastOfflineAt instanceof Date);
+  check('totalTransitions === 4', record?.totalTransitions === 4);
+  check(
+    'statusCounts incremented once per status',
+    record?.statusCounts?.online === 1 &&
+      record?.statusCounts?.idle === 1 &&
+      record?.statusCounts?.dnd === 1 &&
+      record?.statusCounts?.offline === 1,
   );
-  const noopAfter = await PresenceLog.countDocuments({ discordUserId: MONITORED_USER });
-  check('no-op transition writes 0 rows', noopBefore === noopAfter);
+  check(
+    'lastOnlineAt is at or before lastOfflineAt (offline came last)',
+    record?.lastOnlineAt instanceof Date &&
+      record?.lastOfflineAt instanceof Date &&
+      record.lastOnlineAt.getTime() <= record.lastOfflineAt.getTime(),
+  );
 
-  logger.info('--- Filter: unmonitored user is skipped by default ---');
+  logger.info('--- activity_logs has 4 presence_update entries for this user ---');
+  const activityCount = await ActivityLog.countDocuments({
+    discordUserId: MONITORED_USER,
+    activityType: 'presence_update',
+  });
+  check(`activity_logs presence_update count === 4 (got ${activityCount})`, activityCount === 4);
+
+  logger.info('--- Filter behaviour preserved ---');
   const skipped = await tracker.handle(
     { status: 'offline' },
     mockPresence({ userId: UNMONITORED_USER, guildId: SEEDED_GUILD, status: 'online' }),
   );
   check('unmonitored user returns null', skipped === null);
-  const unmonCount = await PresenceLog.countDocuments({ discordUserId: UNMONITORED_USER });
-  check('unmonitored user writes 0 rows', unmonCount === 0);
-
-  logger.info('--- Filter: bot user is skipped by default ---');
-  const botSaved = await tracker.handle(
+  const botResult = await tracker.handle(
     { status: 'offline' },
     mockPresence({
       userId: BOT_USER,
@@ -122,16 +213,9 @@ async function run() {
       isBot: true,
     }),
   );
-  check('bot user returns null', botSaved === null);
+  check('bot user returns null', botResult === null);
 
-  logger.info('--- Verify final row count for monitored user ---');
-  const finalCount = await PresenceLog.countDocuments({ discordUserId: MONITORED_USER });
-  check(`monitored user has 4 transition rows (got ${finalCount})`, finalCount === 4);
-
-  await PresenceLog.deleteMany({
-    discordUserId: { $in: [MONITORED_USER, UNMONITORED_USER, BOT_USER] },
-  });
-
+  await resetMonitoredUser();
   logger.info(`\nResults: ${passed} passed, ${failed} failed.`);
 }
 

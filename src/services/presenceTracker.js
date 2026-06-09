@@ -1,6 +1,6 @@
 import { config } from '../config/index.js';
 import { logger } from '../utils/logger.js';
-import { PresenceLog, UserMonitoring } from '../database/models/index.js';
+import { ActivityLog, PresenceLog, UserMonitoring } from '../database/models/index.js';
 
 const VALID_STATUSES = new Set(['online', 'idle', 'dnd', 'offline']);
 
@@ -64,15 +64,68 @@ export function buildTransition({ oldPresence, newPresence }) {
   };
 }
 
+/**
+ * Pure function: returns the MongoDB update document for the users_monitoring
+ * record corresponding to this transition. Exposed for unit testing.
+ */
+export function buildMonitoringUpdate(transition) {
+  const setOps = {
+    currentStatus: transition.currentStatus,
+    previousStatus: transition.previousStatus,
+    lastSeenAt: transition.timestamp,
+    lastStatusChangeAt: transition.timestamp,
+  };
+  if (transition.currentStatus === 'online') {
+    setOps.lastOnlineAt = transition.timestamp;
+  }
+  if (transition.currentStatus === 'offline') {
+    setOps.lastOfflineAt = transition.timestamp;
+  }
+  if (transition.username) setOps.username = transition.username;
+
+  return {
+    $set: setOps,
+    $inc: {
+      [`statusCounts.${transition.currentStatus}`]: 1,
+      totalTransitions: 1,
+    },
+  };
+}
+
+/**
+ * Pure function: returns the ActivityLog payload for this transition.
+ */
+export function buildActivityLogEntry(transition) {
+  return {
+    discordUserId: transition.discordUserId,
+    guildId: transition.guildId,
+    activityType: 'presence_update',
+    channelId: null,
+    channelName: null,
+    content: `Status changed: ${transition.previousStatus ?? 'unknown'} -> ${transition.currentStatus}`,
+    metadata: {
+      previousStatus: transition.previousStatus,
+      currentStatus: transition.currentStatus,
+      previousActivities: transition.previousActivities,
+      currentActivities: transition.currentActivities,
+      clientStatus: transition.clientStatus,
+      isBot: transition.isBot,
+    },
+    timestamp: transition.timestamp,
+  };
+}
+
 export class PresenceTracker {
   constructor({
     presenceLogModel = PresenceLog,
     userMonitoringModel = UserMonitoring,
+    activityLogModel = ActivityLog,
     options = config.presence,
     log = logger,
   } = {}) {
     this.PresenceLog = presenceLogModel;
     this.UserMonitoring = userMonitoringModel;
+    this.ActivityLog = activityLogModel;
     this.options = options;
     this.logger = log;
     this.monitoredCache = new Map();
@@ -95,6 +148,43 @@ export class PresenceTracker {
     return value;
   }
 
+  /**
+   * Persists a transition to all three collections in parallel. A failure on
+   * any individual collection is logged but does not block the others — this
+   * is monitoring data, eventual consistency is acceptable.
+   */
+  async recordTransition(transition) {
+    const monitoringFilter = {
+      discordUserId: transition.discordUserId,
+      guildId: transition.guildId,
+    };
+    const monitoringUpdate = buildMonitoringUpdate(transition);
+    const activityEntry = buildActivityLogEntry(transition);
+
+    const [presenceResult, monitoringResult, activityResult] = await Promise.allSettled([
+      this.PresenceLog.create(transition),
+      this.UserMonitoring.updateOne(monitoringFilter, monitoringUpdate),
+      this.ActivityLog.create(activityEntry),
+    ]);
+
+    if (presenceResult.status === 'rejected') {
+      this.logger.error('Failed to write presence_log row', presenceResult.reason);
+    }
+    if (monitoringResult.status === 'rejected') {
+      this.logger.error('Failed to update users_monitoring record', monitoringResult.reason);
+    }
+    if (activityResult.status === 'rejected') {
+      this.logger.error('Failed to write activity_log row', activityResult.reason);
+    }
+
+    return {
+      presenceLog: presenceResult.status === 'fulfilled' ? presenceResult.value : null,
+      monitoringUpdated:
+        monitoringResult.status === 'fulfilled' && (monitoringResult.value.matchedCount ?? 0) > 0,
+      activityLog: activityResult.status === 'fulfilled' ? activityResult.value : null,
+    };
+  }
+
   async handle(oldPresence, newPresence) {
     if (!this.options.enabled) return null;
 
@@ -105,13 +195,7 @@ export class PresenceTracker {
     const monitored = await this.isMonitored(transition.discordUserId, transition.guildId);
     if (!monitored) return null;
 
-    let saved;
-    try {
-      saved = await this.PresenceLog.create(transition);
-    } catch (error) {
-      this.logger.error('Failed to persist presence transition', error);
-      return null;
-    }
+    const result = await this.recordTransition(transition);
 
     const clients = activeClients(transition.clientStatus);
     const clientSuffix = clients.length ? ` [${clients.join(', ')}]` : '';
@@ -119,6 +203,7 @@ export class PresenceTracker {
       `Presence: user=${transition.discordUserId} guild=${transition.guildId} ` +
         `${transition.previousStatus ?? 'unknown'} -> ${transition.currentStatus}${clientSuffix}`,
     );
-    return saved;
+
+    return result;
   }
 }

@@ -16,6 +16,7 @@ export const ACTIVITY_TYPES = [
   'nickname_change',
   'reaction_add',
   'reaction_remove',
+  'presence_update',
 ];
 
 const activityLogSchema = new Schema(

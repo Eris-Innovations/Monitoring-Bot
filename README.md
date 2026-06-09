@@ -116,10 +116,47 @@ non-monitoring deployments or local testing without the privileged toggles.
    - Skips bot accounts unless `PRESENCE_INCLUDE_BOTS=true`.
    - By default, only persists transitions for users in `users_monitoring` with
      `monitoringEnabled=true`. Set `PRESENCE_TRACK_ALL_USERS=true` to log everyone.
-   - Persists `previousStatus → currentStatus`, activities, and per-client status
-     (desktop / mobile / web) to `presence_logs`.
 3. A short-lived in-memory cache (default 60s, configurable via
    `PRESENCE_MONITORED_CACHE_TTL_MS`) prevents hammering MongoDB on busy guilds.
+
+### Status tracking engine (DAM-5)
+
+For every real transition, `PresenceTracker.recordTransition()` fans out **three
+parallel writes** via `Promise.allSettled`, so a transient failure on one collection
+does not block the others:
+
+| Collection         | Write                                                                                                                                                                                                                                |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `presence_logs`    | New row capturing `previousStatus → currentStatus`, activities, and per-client status.                                                                                                                                               |
+| `users_monitoring` | `$set` current/previous status + `lastSeenAt` + `lastStatusChangeAt`; `lastOnlineAt` updated when transitioning to `online`; `lastOfflineAt` when transitioning to `offline`. `$inc` `statusCounts.<status>` and `totalTransitions`. |
+| `activity_logs`    | New row with `activityType: 'presence_update'`, human-readable `content`, and full metadata (statuses, activities, clientStatus).                                                                                                    |
+
+Fields added to `users_monitoring`:
+
+| Field                | Type                               | Updated when                            |
+| -------------------- | ---------------------------------- | --------------------------------------- |
+| `currentStatus`      | `online \| idle \| dnd \| offline` | Every transition                        |
+| `previousStatus`     | same enum or `null`                | Every transition                        |
+| `lastSeenAt`         | `Date`                             | Every transition                        |
+| `lastStatusChangeAt` | `Date`                             | Every transition                        |
+| `lastOnlineAt`       | `Date`                             | Only when `currentStatus === 'online'`  |
+| `lastOfflineAt`      | `Date`                             | Only when `currentStatus === 'offline'` |
+| `statusCounts`       | `{ online, idle, dnd, offline }`   | Counter for the new status, `$inc` by 1 |
+| `totalTransitions`   | `number`                           | `$inc` by 1                             |
+
+Indexes added: `(guildId, currentStatus)` and `(guildId, lastSeenAt desc)` — supports
+"who is currently online in guild X?" and "who has been seen most recently in guild X?".
+
+### Pure helpers (testable)
+
+`src/services/presenceTracker.js` also exports:
+
+- `buildTransition({ oldPresence, newPresence })` — pure diff, returns `null` for no-op.
+- `buildMonitoringUpdate(transition)` — returns the `$set/$inc` document.
+- `buildActivityLogEntry(transition)` — returns the `activity_logs` payload.
+
+Use `node scripts/test-presence-tracker.js` for a self-contained 32-assertion smoke test
+against the configured MongoDB.
 
 ### Sample log line
 
