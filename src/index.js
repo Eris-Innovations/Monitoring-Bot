@@ -3,8 +3,11 @@ import { config } from './config/index.js';
 import { logger } from './utils/logger.js';
 import { loadCommands } from './commands/index.js';
 import { registerEvents } from './events/index.js';
+import { connectDatabase, disconnectDatabase } from './database/index.js';
 
 async function main() {
+  await connectDatabase();
+
   const client = new Client({
     intents: [GatewayIntentBits.Guilds],
   });
@@ -19,13 +22,22 @@ async function main() {
     logger.error('Uncaught exception', error);
   });
 
+  let shuttingDown = false;
   const shutdown = async (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     logger.info(`Received ${signal}. Shutting down...`);
     try {
       await client.destroy();
-    } finally {
-      process.exit(0);
+    } catch (error) {
+      logger.error('Error destroying Discord client', error);
     }
+    try {
+      await disconnectDatabase();
+    } catch (error) {
+      logger.error('Error disconnecting from MongoDB', error);
+    }
+    process.exit(0);
   };
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
