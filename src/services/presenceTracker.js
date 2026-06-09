@@ -1,6 +1,7 @@
 import { config } from '../config/index.js';
 import { logger } from '../utils/logger.js';
 import { ActivityLog, PresenceLog, UserMonitoring } from '../database/models/index.js';
+import { IdleTimerManager } from './idleTimerManager.js';
 
 const VALID_STATUSES = new Set(['online', 'idle', 'dnd', 'offline']);
 
@@ -34,10 +35,6 @@ export function activeClients(clientStatus) {
   return Object.keys(snap);
 }
 
-/**
- * Pure function: returns a PresenceLog document payload when the status
- * transitioned, or `null` when there is no transition to log.
- */
 export function buildTransition({ oldPresence, newPresence }) {
   const userId = newPresence?.userId ?? newPresence?.user?.id ?? null;
   const guildId = newPresence?.guild?.id ?? newPresence?.guildId ?? null;
@@ -64,10 +61,6 @@ export function buildTransition({ oldPresence, newPresence }) {
   };
 }
 
-/**
- * Pure function: returns the MongoDB update document for the users_monitoring
- * record corresponding to this transition. Exposed for unit testing.
- */
 export function buildMonitoringUpdate(transition) {
   const setOps = {
     currentStatus: transition.currentStatus,
@@ -75,12 +68,8 @@ export function buildMonitoringUpdate(transition) {
     lastSeenAt: transition.timestamp,
     lastStatusChangeAt: transition.timestamp,
   };
-  if (transition.currentStatus === 'online') {
-    setOps.lastOnlineAt = transition.timestamp;
-  }
-  if (transition.currentStatus === 'offline') {
-    setOps.lastOfflineAt = transition.timestamp;
-  }
+  if (transition.currentStatus === 'online') setOps.lastOnlineAt = transition.timestamp;
+  if (transition.currentStatus === 'offline') setOps.lastOfflineAt = transition.timestamp;
   if (transition.username) setOps.username = transition.username;
 
   return {
@@ -92,9 +81,6 @@ export function buildMonitoringUpdate(transition) {
   };
 }
 
-/**
- * Pure function: returns the ActivityLog payload for this transition.
- */
 export function buildActivityLogEntry(transition) {
   return {
     discordUserId: transition.discordUserId,
@@ -115,12 +101,65 @@ export function buildActivityLogEntry(transition) {
   };
 }
 
+/**
+ * Default onTimeout handler: persists an `idle_timeout` activity log and
+ * bumps the user's monitoring record counters. Exposed so tests can stub it.
+ */
+export function makeDefaultIdleTimeoutHandler({
+  activityLogModel = ActivityLog,
+  userMonitoringModel = UserMonitoring,
+  log = logger,
+} = {}) {
+  return async ({ discordUserId, guildId, timeoutMs, idleSince, firedAt }) => {
+    const idleForMs = firedAt.getTime() - (idleSince?.getTime?.() ?? firedAt.getTime());
+
+    const [activityResult, monitoringResult] = await Promise.allSettled([
+      activityLogModel.create({
+        discordUserId,
+        guildId,
+        activityType: 'idle_timeout',
+        channelId: null,
+        channelName: null,
+        content: `Idle timeout fired (${Math.round(timeoutMs / 1000)}s threshold)`,
+        metadata: {
+          timeoutMs,
+          idleSince,
+          idleForMs,
+        },
+        timestamp: firedAt,
+      }),
+      userMonitoringModel.updateOne(
+        { discordUserId, guildId },
+        {
+          $set: { lastIdleTimeoutAt: firedAt },
+          $inc: { idleTimeoutCount: 1 },
+        },
+      ),
+    ]);
+
+    if (activityResult.status === 'rejected') {
+      log.error('idle-timer: failed to write activity_log row', activityResult.reason);
+    }
+    if (monitoringResult.status === 'rejected') {
+      log.error('idle-timer: failed to update users_monitoring', monitoringResult.reason);
+    }
+
+    log.warn(
+      `Idle timeout: user=${discordUserId} guild=${guildId} ` +
+        `idle for ~${Math.round(idleForMs / 1000)}s (threshold=${Math.round(timeoutMs / 1000)}s)`,
+    );
+  };
+}
+
 export class PresenceTracker {
   constructor({
     presenceLogModel = PresenceLog,
     userMonitoringModel = UserMonitoring,
     activityLogModel = ActivityLog,
     options = config.presence,
+    idleTimerOptions = config.idleTimer,
+    idleTimerManager,
+    onIdleTimeout,
     log = logger,
   } = {}) {
     this.PresenceLog = presenceLogModel;
@@ -129,10 +168,35 @@ export class PresenceTracker {
     this.options = options;
     this.logger = log;
     this.monitoredCache = new Map();
+
+    if (idleTimerManager) {
+      this.idleTimers = idleTimerManager;
+    } else if (idleTimerOptions?.enabled) {
+      this.idleTimers = new IdleTimerManager({
+        options: idleTimerOptions,
+        onTimeout:
+          onIdleTimeout ??
+          makeDefaultIdleTimeoutHandler({
+            activityLogModel,
+            userMonitoringModel,
+            log,
+          }),
+        log,
+      });
+    } else {
+      this.idleTimers = null;
+    }
   }
 
-  async isMonitored(discordUserId, guildId) {
-    if (this.options.trackAllUsers) return true;
+  /**
+   * Returns `{ idleTimeoutMs }` for a monitored user, or null if not monitored.
+   * When trackAllUsers is enabled, returns a virtual record so non-registered
+   * users still get default-timeout idle timers.
+   */
+  async getMonitoringRecord(discordUserId, guildId) {
+    if (this.options.trackAllUsers) {
+      return { idleTimeoutMs: null };
+    }
 
     const key = `${guildId}:${discordUserId}`;
     const cached = this.monitoredCache.get(key);
@@ -141,18 +205,12 @@ export class PresenceTracker {
 
     const doc = await this.UserMonitoring.findOne(
       { discordUserId, guildId, monitoringEnabled: true },
-      { _id: 1 },
+      { _id: 1, idleTimeoutMs: 1 },
     ).lean();
-    const value = Boolean(doc);
-    this.monitoredCache.set(key, { value, expiresAt: now + this.options.monitoredCacheTtlMs });
-    return value;
+    this.monitoredCache.set(key, { value: doc, expiresAt: now + this.options.monitoredCacheTtlMs });
+    return doc;
   }
 
-  /**
-   * Persists a transition to all three collections in parallel. A failure on
-   * any individual collection is logged but does not block the others — this
-   * is monitoring data, eventual consistency is acceptable.
-   */
   async recordTransition(transition) {
     const monitoringFilter = {
       discordUserId: transition.discordUserId,
@@ -185,6 +243,32 @@ export class PresenceTracker {
     };
   }
 
+  /**
+   * Drive the idle timer based on the transition:
+   *   - transitioning TO 'idle'     → start a timer (replaces any existing one)
+   *   - transitioning OUT OF 'idle' → cancel any pending timer
+   * Practical interpretation of the AC "cancel when user returns online" —
+   * any non-idle status (online/dnd/offline) cancels.
+   */
+  applyIdleTimer(transition, monitoringRecord) {
+    if (!this.idleTimers) return;
+
+    if (transition.currentStatus === 'idle') {
+      this.idleTimers.start({
+        discordUserId: transition.discordUserId,
+        guildId: transition.guildId,
+        timeoutMs: monitoringRecord?.idleTimeoutMs ?? undefined,
+        idleSince: transition.timestamp,
+        context: { previousStatus: transition.previousStatus },
+      });
+    } else {
+      this.idleTimers.cancel({
+        discordUserId: transition.discordUserId,
+        guildId: transition.guildId,
+      });
+    }
+  }
+
   async handle(oldPresence, newPresence) {
     if (!this.options.enabled) return null;
 
@@ -192,10 +276,14 @@ export class PresenceTracker {
     if (!transition) return null;
     if (transition.isBot && !this.options.includeBots) return null;
 
-    const monitored = await this.isMonitored(transition.discordUserId, transition.guildId);
-    if (!monitored) return null;
+    const monitoringRecord = await this.getMonitoringRecord(
+      transition.discordUserId,
+      transition.guildId,
+    );
+    if (!monitoringRecord) return null;
 
     const result = await this.recordTransition(transition);
+    this.applyIdleTimer(transition, monitoringRecord);
 
     const clients = activeClients(transition.clientStatus);
     const clientSuffix = clients.length ? ` [${clients.join(', ')}]` : '';
@@ -206,4 +294,20 @@ export class PresenceTracker {
 
     return result;
   }
+
+  /** Clears any pending idle timers. Call on shutdown. */
+  dispose() {
+    if (this.idleTimers) this.idleTimers.dispose();
+    this.monitoredCache.clear();
+  }
+}
+
+let defaultInstance = null;
+export function getPresenceTracker() {
+  if (!defaultInstance) defaultInstance = new PresenceTracker();
+  return defaultInstance;
+}
+export function resetPresenceTrackerSingleton() {
+  if (defaultInstance) defaultInstance.dispose();
+  defaultInstance = null;
 }

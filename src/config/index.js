@@ -48,6 +48,16 @@ function loadConfig() {
       includeBots: parseBool(process.env.PRESENCE_INCLUDE_BOTS, false),
       monitoredCacheTtlMs: parseInt10(process.env.PRESENCE_MONITORED_CACHE_TTL_MS, 60_000),
     },
+    idleTimer: {
+      enabled: parseBool(process.env.IDLE_TIMER_ENABLED, true),
+      // Default idle timeout when users_monitoring.idleTimeoutMs is unset.
+      defaultTimeoutMs: parseInt10(process.env.IDLE_TIMER_DEFAULT_MS, 15 * 60 * 1000),
+      // Floor — anything below is clamped up. Prevents accidentally setting
+      // 0 (= no timer) or absurdly short timers that would spam alerts.
+      minTimeoutMs: parseInt10(process.env.IDLE_TIMER_MIN_MS, 1_000),
+      // Ceiling — anything above is clamped down. Defaults to 24h.
+      maxTimeoutMs: parseInt10(process.env.IDLE_TIMER_MAX_MS, 24 * 60 * 60 * 1000),
+    },
     members: {
       enabled: parseBool(process.env.MEMBER_TRACKING_ENABLED, true),
       autoRegisterOnJoin: parseBool(process.env.AUTO_REGISTER_NEW_MEMBERS, true),

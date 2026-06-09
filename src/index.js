@@ -7,6 +7,7 @@ import { registerEvents } from './events/index.js';
 import { connectDatabase, disconnectDatabase } from './database/index.js';
 import { runStartupValidation, StartupValidationError } from './startup/validate.js';
 import { deployCommands } from './services/commandDeployer.js';
+import { resetPresenceTrackerSingleton } from './services/presenceTracker.js';
 
 function isFatalLoginError(error) {
   if (error instanceof StartupValidationError) return true;
@@ -49,6 +50,11 @@ function installShutdownHandlers(client) {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info(`Received ${signal}. Shutting down...`);
+    try {
+      resetPresenceTrackerSingleton();
+    } catch (error) {
+      logger.error('Error disposing presence tracker', error);
+    }
     try {
       await client.destroy();
     } catch (error) {

@@ -62,6 +62,15 @@ const userMonitoringSchema = new Schema(
     leaveCount: { type: Number, default: 0, min: 0 },
     isBot: { type: Boolean, default: false },
     autoRegistered: { type: Boolean, default: false },
+
+    // ── Idle timer (DAM-7) ───────────────────────────────────────────────
+    // Optional per-user override of config.idleTimer.defaultTimeoutMs.
+    // null/undefined => use the global default. Values are always clamped at
+    // runtime by IdleTimerManager.resolveTimeout() against config.idleTimer
+    // (minTimeoutMs/maxTimeoutMs), so no schema-level min is enforced here.
+    idleTimeoutMs: { type: Number, default: null, min: 1 },
+    lastIdleTimeoutAt: { type: Date, default: null },
+    idleTimeoutCount: { type: Number, default: 0, min: 0 },
   },
   {
     timestamps: true,

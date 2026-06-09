@@ -233,6 +233,67 @@ Indexes added: `(guildId, isInGuild)` and `(guildId, joinedAt desc)` — support
 Run `node scripts/test-member-lifecycle.js` for a 49-assertion smoke test against
 the configured MongoDB.
 
+## Idle timer management (DAM-7)
+
+A monitored user transitioning to `idle` starts an in-memory timer keyed by
+`(guildId, discordUserId)`. If the user remains idle for the configured timeout,
+the timer fires and:
+
+- writes an `idle_timeout` row to `activity_logs` (with `metadata.timeoutMs` and
+  `metadata.idleForMs`)
+- `$set lastIdleTimeoutAt` and `$inc idleTimeoutCount` on `users_monitoring`
+- logs a `[WARN] Idle timeout:` line
+
+Any transition out of `idle` (to `online`, `dnd`, **or** `offline`) **cancels**
+the pending timer for that user. Re-entering `idle` starts a fresh timer.
+
+### Per-user override
+
+Set `users_monitoring.idleTimeoutMs` to override the global default for a specific
+user. The value is fetched alongside the monitored-user lookup (cached, default
+TTL 60s) so per-user resolution adds no extra DB round-trip per presence event.
+
+```js
+// E.g. shorten timeout for a high-priority user
+await UserMonitoring.updateOne(
+  { discordUserId: '...', guildId: '...' },
+  { $set: { idleTimeoutMs: 5 * 60 * 1000 } }, // 5 minutes
+);
+```
+
+Requested timeouts are clamped at runtime into `[IDLE_TIMER_MIN_MS, IDLE_TIMER_MAX_MS]`,
+so a misconfigured `0` won't busy-loop and a runaway `Number.MAX_SAFE_INTEGER`
+won't outlive the process.
+
+### Lifetime & shutdown
+
+Timers are **in-memory only** — they do not survive a bot restart. On `SIGINT`/`SIGTERM`,
+`resetPresenceTrackerSingleton()` (wired in `src/index.js`) calls
+`PresenceTracker.dispose()` which clears all pending timers via `IdleTimerManager.dispose()`.
+On restart, the bot re-establishes state from the next round of `presenceUpdate` events.
+
+### Architecture
+
+```
+presenceUpdate ─► PresenceTracker.handle()
+                       │
+                       ├─► recordTransition()   (presence_logs / users_monitoring / activity_logs)
+                       │
+                       └─► applyIdleTimer(transition, monitoringRecord)
+                              │
+                              │  currentStatus === 'idle'
+                              │      → IdleTimerManager.start({ userId, guildId, timeoutMs })
+                              │           replaces any existing timer for this user
+                              │
+                              │  currentStatus !== 'idle'
+                              │      → IdleTimerManager.cancel({ userId, guildId })
+                              ▼
+                       on timeout fire ─► writes activity_log + updates users_monitoring
+```
+
+Run `node scripts/test-idle-timer.js` for a 39-assertion suite (unit tests with a
+fake clock + integration tests against MongoDB with short-fuse timers).
+
 ## Bot lifecycle
 
 Boot order in `src/index.js`:

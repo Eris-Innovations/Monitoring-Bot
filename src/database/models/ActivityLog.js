@@ -17,6 +17,7 @@ export const ACTIVITY_TYPES = [
   'reaction_add',
   'reaction_remove',
   'presence_update',
+  'idle_timeout',
 ];
 
 const activityLogSchema = new Schema(
