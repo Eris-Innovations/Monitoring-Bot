@@ -2,6 +2,16 @@ import 'dotenv/config';
 
 const REQUIRED_VARS = ['DISCORD_TOKEN', 'DISCORD_CLIENT_ID', 'MONGODB_URI', 'MONGODB_DB_NAME'];
 
+function parseBool(value, fallback = false) {
+  if (value === undefined || value === null || value === '') return fallback;
+  return ['1', 'true', 'yes', 'y', 'on'].includes(String(value).toLowerCase());
+}
+
+function parseInt10(value, fallback) {
+  const n = Number.parseInt(value, 10);
+  return Number.isFinite(n) ? n : fallback;
+}
+
 function loadConfig() {
   const missing = REQUIRED_VARS.filter((key) => !process.env[key]);
   if (missing.length > 0) {
@@ -16,10 +26,21 @@ function loadConfig() {
       token: process.env.DISCORD_TOKEN,
       clientId: process.env.DISCORD_CLIENT_ID,
       guildId: process.env.DISCORD_GUILD_ID || null,
+      autoDeployCommands: parseBool(process.env.AUTO_DEPLOY_COMMANDS, false),
+      presence: {
+        status: process.env.BOT_PRESENCE_STATUS || 'online',
+        activity: process.env.BOT_PRESENCE_ACTIVITY || 'monitoring activity',
+        activityType: process.env.BOT_PRESENCE_ACTIVITY_TYPE || 'Watching',
+      },
     },
     mongo: {
       uri: process.env.MONGODB_URI,
       dbName: process.env.MONGODB_DB_NAME,
+    },
+    startup: {
+      loginMaxAttempts: parseInt10(process.env.LOGIN_MAX_ATTEMPTS, 5),
+      loginInitialDelayMs: parseInt10(process.env.LOGIN_INITIAL_DELAY_MS, 2000),
+      loginMaxDelayMs: parseInt10(process.env.LOGIN_MAX_DELAY_MS, 30_000),
     },
     env: process.env.NODE_ENV || 'development',
     logLevel: process.env.LOG_LEVEL || 'info',

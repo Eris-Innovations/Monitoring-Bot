@@ -71,15 +71,57 @@ Monitoring-Bot/
 │   │       ├── ActivityLog.js
 │   │       └── index.js
 │   ├── events/                    # Discord event handlers (auto-loaded)
-│   ├── services/                  # Monitoring services (uptime, alerts, etc.)
+│   │   ├── ready.js
+│   │   ├── interactionCreate.js
+│   │   ├── error.js / warn.js / invalidated.js
+│   │   └── shard*.js              # Reconnection lifecycle handlers
+│   ├── services/
+│   │   └── commandDeployer.js     # Shared command registration logic
+│   ├── startup/
+│   │   └── validate.js            # Startup validation checks
 │   ├── utils/
-│   │   └── logger.js
+│   │   ├── logger.js
+│   │   └── retry.js               # Exponential-backoff retry
 │   └── index.js                   # Entry point
 ├── .env.example
 ├── eslint.config.js               # ESLint flat config
 ├── migrate-mongo-config.cjs       # migrate-mongo config
 └── package.json
 ```
+
+## Bot lifecycle
+
+Boot order in `src/index.js`:
+
+1. **Install process error handlers** (`unhandledRejection`, `uncaughtException`).
+2. **Connect to MongoDB** (`mongoose`).
+3. **Run startup validation** (`src/startup/validate.js`):
+   - `DISCORD_TOKEN` shape check (3 dot-separated base64url segments).
+   - `DISCORD_CLIENT_ID` / `DISCORD_GUILD_ID` are valid Discord snowflakes.
+   - MongoDB is in `readyState=1`.
+   - REST preflight: `GET /applications/@me` to confirm the token works.
+   - Application ID returned by Discord matches `DISCORD_CLIENT_ID`.
+4. **Construct `Client`** with the required intents.
+5. **Auto-load commands and events** from `src/commands` / `src/events`.
+6. **Install shutdown handlers** for `SIGINT` / `SIGTERM`.
+7. **Optionally auto-deploy slash commands** if `AUTO_DEPLOY_COMMANDS=true`.
+8. **`client.login` with exponential backoff** — retries transient network errors but fails
+   fast on `401` / `403` / `TokenInvalid`.
+
+### Reconnection & error handling
+
+| Event               | Handler file                      | Behavior                                               |
+| ------------------- | --------------------------------- | ------------------------------------------------------ |
+| `ShardReady`        | `src/events/shardReady.js`        | Logs shard id + unavailable guild count                |
+| `ShardError`        | `src/events/shardError.js`        | Logs error; discord.js handles reconnection internally |
+| `ShardDisconnect`   | `src/events/shardDisconnect.js`   | Logs close code + reason                               |
+| `ShardReconnecting` | `src/events/shardReconnecting.js` | Logs reconnection attempt                              |
+| `ShardResume`       | `src/events/shardResume.js`       | Logs replayed event count                              |
+| `Error` / `Warn`    | `src/events/error.js`, `warn.js`  | Forwarded to the structured logger                     |
+| `Invalidated`       | `src/events/invalidated.js`       | Logs and exits with code 1 (let supervisor restart)    |
+
+MongoDB reconnection is handled by `mongoose` itself; `connected` / `disconnected` /
+`reconnected` events are logged from `src/database/index.js`.
 
 ## Database
 
