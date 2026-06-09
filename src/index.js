@@ -8,6 +8,7 @@ import { connectDatabase, disconnectDatabase } from './database/index.js';
 import { runStartupValidation, StartupValidationError } from './startup/validate.js';
 import { deployCommands } from './services/commandDeployer.js';
 import { resetPresenceTrackerSingleton } from './services/presenceTracker.js';
+import { resetReminderServiceSingleton, setReminderClient } from './services/reminderService.js';
 
 function isFatalLoginError(error) {
   if (error instanceof StartupValidationError) return true;
@@ -52,8 +53,9 @@ function installShutdownHandlers(client) {
     logger.info(`Received ${signal}. Shutting down...`);
     try {
       resetPresenceTrackerSingleton();
+      resetReminderServiceSingleton();
     } catch (error) {
-      logger.error('Error disposing presence tracker', error);
+      logger.error('Error disposing presence/reminder services', error);
     }
     try {
       await client.destroy();
@@ -96,6 +98,7 @@ async function main() {
     );
   }
   const client = new Client({ intents });
+  setReminderClient(client);
 
   await loadCommands(client);
   await registerEvents(client);

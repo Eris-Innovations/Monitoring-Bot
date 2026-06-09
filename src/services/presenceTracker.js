@@ -2,6 +2,7 @@ import { config } from '../config/index.js';
 import { logger } from '../utils/logger.js';
 import { ActivityLog, PresenceLog, UserMonitoring } from '../database/models/index.js';
 import { IdleTimerManager } from './idleTimerManager.js';
+import { getReminderService } from './reminderService.js';
 
 const VALID_STATUSES = new Set(['online', 'idle', 'dnd', 'offline']);
 
@@ -108,6 +109,7 @@ export function buildActivityLogEntry(transition) {
 export function makeDefaultIdleTimeoutHandler({
   activityLogModel = ActivityLog,
   userMonitoringModel = UserMonitoring,
+  reminderService = null, // lazy-resolved via getReminderService() if null
   log = logger,
 } = {}) {
   return async ({ discordUserId, guildId, timeoutMs, idleSince, firedAt }) => {
@@ -121,11 +123,7 @@ export function makeDefaultIdleTimeoutHandler({
         channelId: null,
         channelName: null,
         content: `Idle timeout fired (${Math.round(timeoutMs / 1000)}s threshold)`,
-        metadata: {
-          timeoutMs,
-          idleSince,
-          idleForMs,
-        },
+        metadata: { timeoutMs, idleSince, idleForMs },
         timestamp: firedAt,
       }),
       userMonitoringModel.updateOne(
@@ -148,6 +146,21 @@ export function makeDefaultIdleTimeoutHandler({
       `Idle timeout: user=${discordUserId} guild=${guildId} ` +
         `idle for ~${Math.round(idleForMs / 1000)}s (threshold=${Math.round(timeoutMs / 1000)}s)`,
     );
+
+    // DAM-8: send DM reminder as a side-effect. Failures are logged + persisted
+    // to activity_logs inside the service, so they never crash the timer chain.
+    try {
+      const svc = reminderService ?? getReminderService();
+      if (svc?.hasClient?.()) {
+        await svc.sendIdleReminder({ discordUserId, guildId, timeoutMs, idleSince, firedAt });
+      } else {
+        log.debug?.(
+          `Skipping DM reminder for user=${discordUserId} — reminder service has no client.`,
+        );
+      }
+    } catch (error) {
+      log.error('idle-timer: reminderService.sendIdleReminder threw', error);
+    }
   };
 }
 

@@ -18,6 +18,8 @@ export const ACTIVITY_TYPES = [
   'reaction_remove',
   'presence_update',
   'idle_timeout',
+  'dm_reminder_sent',
+  'dm_reminder_failed',
 ];
 
 const activityLogSchema = new Schema(

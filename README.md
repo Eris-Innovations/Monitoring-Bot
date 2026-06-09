@@ -76,7 +76,12 @@ Monitoring-Bot/
 │   │   ├── error.js / warn.js / invalidated.js
 │   │   └── shard*.js              # Reconnection lifecycle handlers
 │   ├── services/
-│   │   └── commandDeployer.js     # Shared command registration logic
+│   │   ├── commandDeployer.js     # Shared command registration logic
+│   │   ├── presenceTracker.js     # presenceUpdate handler + idle timers
+│   │   ├── memberLifecycleTracker.js
+│   │   ├── idleTimerManager.js    # In-memory per-user idle timers
+│   │   ├── reminderService.js     # DM reminder sender + failure logging
+│   │   └── reminderTemplates.js   # Templates + placeholder rendering
 │   ├── startup/
 │   │   └── validate.js            # Startup validation checks
 │   ├── utils/
@@ -293,6 +298,92 @@ presenceUpdate ─► PresenceTracker.handle()
 
 Run `node scripts/test-idle-timer.js` for a 39-assertion suite (unit tests with a
 fake clock + integration tests against MongoDB with short-fuse timers).
+
+## DM reminder notifications (DAM-8)
+
+When an idle timer fires for a monitored user, the bot also sends them a DM as a
+gentle nudge. The DM flow is decoupled from the timer logic — it runs as an
+opt-out side-effect inside `makeDefaultIdleTimeoutHandler`, so a DM failure
+never blocks the `idle_timeout` write.
+
+### Template & placeholders
+
+Templates live in `src/services/reminderTemplates.js`. The idle reminder DM is
+rendered as a Discord embed with `title` / `description` / `footer`, each
+running through `renderTemplate()` which substitutes `{placeholder}` tokens.
+Unknown placeholders are left as-is so misconfigured templates are visible
+rather than silently swallowed.
+
+Supported placeholders:
+
+| Placeholder          | Value                                                                |
+| -------------------- | -------------------------------------------------------------------- |
+| `{username}`         | `user.username`                                                      |
+| `{displayName}`      | `member.displayName` (falls back to `globalName`, then `username`)   |
+| `{userId}`           | `user.id`                                                            |
+| `{guildName}`        | `guild.name`                                                         |
+| `{guildId}`          | `guild.id`                                                           |
+| `{idleDuration}`     | Human-readable (`"15 minutes"`, `"3 hours"`)                         |
+| `{idleDurationMs}`   | Raw ms the user has been idle                                        |
+| `{timeoutDuration}`  | Human-readable timeout threshold                                     |
+| `{timeoutMs}`        | Raw configured timeout                                               |
+| `{firedAt}`          | ISO 8601 timestamp                                                   |
+| `{firedAtTimestamp}` | Discord relative timestamp (`<t:UNIX:R>`) for client-local rendering |
+| `{botName}`          | The bot's own username                                               |
+
+Override the defaults via env without code changes:
+
+- `REMINDER_IDLE_TITLE`
+- `REMINDER_IDLE_BODY`
+- `REMINDER_IDLE_FOOTER`
+
+### Failure handling
+
+`ReminderService.sendIdleReminder()` always resolves (never throws). It returns:
+
+| Return shape                                             | When                                              |
+| -------------------------------------------------------- | ------------------------------------------------- |
+| `{ delivered: true, messageId, vars }`                   | DM sent successfully                              |
+| `{ delivered: false, reason: 'disabled' }`               | `REMINDERS_ENABLED=false`                         |
+| `{ delivered: false, reason: 'no-client' }`              | Service was called before `setReminderClient()`   |
+| `{ delivered: false, reason: 'resolve-failed' }`         | Could not resolve `(guild, user)` via cache/fetch |
+| `{ delivered: false, reason: 'bot-target' }`             | Target is a bot account — never DM bots           |
+| `{ delivered: false, reason: 'dry-run', vars }`          | `REMINDERS_DRY_RUN=true`                          |
+| `{ delivered: false, reason: 'send-failed', errorCode }` | `user.send()` rejected                            |
+
+Discord error codes treated as "user unreachable, do not retry" (logged as
+`warn`, not `error`): `50007` (cannot DM this user), `10013` (unknown user),
+`10003` (unknown channel), `20026` (cannot DM a bot). All other send errors are
+logged as `error`.
+
+### Activity logging
+
+Every send attempt writes one row to `activity_logs`:
+
+| `activityType`       | Written when                                                             |
+| -------------------- | ------------------------------------------------------------------------ |
+| `dm_reminder_sent`   | DM was successfully delivered (or dry-run, with `metadata.dryRun: true`) |
+| `dm_reminder_failed` | Send rejected, target unresolvable, or any other non-skip failure        |
+
+Failure rows include `metadata.errorCode`, `metadata.httpStatus`, and
+`metadata.unreachable` so you can dashboard "how many users have DMs off?"
+without recomputing classification at query time.
+
+### Configuration knobs
+
+| Env                    | Default      | Purpose                                                  |
+| ---------------------- | ------------ | -------------------------------------------------------- |
+| `REMINDERS_ENABLED`    | `true`       | Master switch                                            |
+| `REMINDERS_DRY_RUN`    | `false`      | Skip `user.send()`; still write a `dm_reminder_sent` row |
+| `REMINDER_IDLE_TITLE`  | _(see code)_ | Embed title template                                     |
+| `REMINDER_IDLE_BODY`   | _(see code)_ | Embed description template                               |
+| `REMINDER_IDLE_FOOTER` | _(see code)_ | Embed footer template                                    |
+
+Run `node scripts/test-reminder-service.js` for a 56-assertion suite covering
+pure template rendering, env overrides, error classification, the success
+path, all failure paths (`50007`, `10013`, resolve-fail), bot short-circuit,
+disabled/dry-run/no-client modes — all against the live MongoDB but with a
+mocked Discord client.
 
 ## Bot lifecycle
 

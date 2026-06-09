@@ -48,6 +48,13 @@ function loadConfig() {
       includeBots: parseBool(process.env.PRESENCE_INCLUDE_BOTS, false),
       monitoredCacheTtlMs: parseInt10(process.env.PRESENCE_MONITORED_CACHE_TTL_MS, 60_000),
     },
+    reminders: {
+      enabled: parseBool(process.env.REMINDERS_ENABLED, true),
+      // When false, DMs are skipped but failure/skipped rows still go into activity_logs
+      // (for audit). Useful in CI/staging where you want to exercise the flow without
+      // actually pinging users.
+      dryRun: parseBool(process.env.REMINDERS_DRY_RUN, false),
+    },
     idleTimer: {
       enabled: parseBool(process.env.IDLE_TIMER_ENABLED, true),
       // Default idle timeout when users_monitoring.idleTimeoutMs is unset.
