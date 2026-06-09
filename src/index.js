@@ -73,9 +73,15 @@ async function main() {
   await connectDatabase();
   await runStartupValidation();
 
-  const client = new Client({
-    intents: [GatewayIntentBits.Guilds],
-  });
+  const intents = [GatewayIntentBits.Guilds];
+  if (config.presence.enabled) {
+    intents.push(GatewayIntentBits.GuildPresences, GatewayIntentBits.GuildMembers);
+    logger.info(
+      'Presence tracking enabled — requesting privileged intents (GuildPresences, GuildMembers). ' +
+        'Ensure both are toggled ON in Developer Portal > Bot > "Privileged Gateway Intents".',
+    );
+  }
+  const client = new Client({ intents });
 
   await loadCommands(client);
   await registerEvents(client);
@@ -93,11 +99,16 @@ async function main() {
   await loginWithRetry(client);
 }
 
-main().catch((error) => {
+main().catch(async (error) => {
   if (error instanceof StartupValidationError) {
     logger.error(`Startup validation failed: ${error.message}`);
   } else {
     logger.error('Failed to start bot', error);
+  }
+  try {
+    await disconnectDatabase();
+  } catch (cleanupError) {
+    logger.error('Error during cleanup', cleanupError);
   }
   process.exit(1);
 });

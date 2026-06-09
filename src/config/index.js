@@ -42,6 +42,12 @@ function loadConfig() {
       loginInitialDelayMs: parseInt10(process.env.LOGIN_INITIAL_DELAY_MS, 2000),
       loginMaxDelayMs: parseInt10(process.env.LOGIN_MAX_DELAY_MS, 30_000),
     },
+    presence: {
+      enabled: parseBool(process.env.PRESENCE_TRACKING_ENABLED, true),
+      trackAllUsers: parseBool(process.env.PRESENCE_TRACK_ALL_USERS, false),
+      includeBots: parseBool(process.env.PRESENCE_INCLUDE_BOTS, false),
+      monitoredCacheTtlMs: parseInt10(process.env.PRESENCE_MONITORED_CACHE_TTL_MS, 60_000),
+    },
     env: process.env.NODE_ENV || 'development',
     logLevel: process.env.LOG_LEVEL || 'info',
   });

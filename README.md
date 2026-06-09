@@ -89,6 +89,44 @@ Monitoring-Bot/
 └── package.json
 ```
 
+## Presence monitoring (DAM-4)
+
+The bot listens for `presenceUpdate` and persists status transitions
+(`online` / `idle` / `dnd` / `offline`) to the `presence_logs` collection.
+
+### Privileged intents — required
+
+`GuildPresences` and `GuildMembers` are **privileged gateway intents**. They must be
+toggled ON in the Discord Developer Portal:
+
+> _Your App → Bot → Privileged Gateway Intents → enable_ `PRESENCE INTENT` _and_ `SERVER MEMBERS INTENT`.
+
+Bots in 100+ guilds also need these intents whitelisted by Discord (verification flow).
+
+If `PRESENCE_TRACKING_ENABLED=false`, the bot will not request these intents — useful for
+non-monitoring deployments or local testing without the privileged toggles.
+
+### How it works
+
+1. `src/events/presenceUpdate.js` (auto-loaded) forwards both old and new presence to
+   `src/services/presenceTracker.js`.
+2. The tracker:
+   - Skips events with no `status` change (Discord also fires `presenceUpdate` on
+     activity/client-status changes).
+   - Skips bot accounts unless `PRESENCE_INCLUDE_BOTS=true`.
+   - By default, only persists transitions for users in `users_monitoring` with
+     `monitoringEnabled=true`. Set `PRESENCE_TRACK_ALL_USERS=true` to log everyone.
+   - Persists `previousStatus → currentStatus`, activities, and per-client status
+     (desktop / mobile / web) to `presence_logs`.
+3. A short-lived in-memory cache (default 60s, configurable via
+   `PRESENCE_MONITORED_CACHE_TTL_MS`) prevents hammering MongoDB on busy guilds.
+
+### Sample log line
+
+```
+[INFO] Presence: user=100000000000000001 guild=000000000000000001 idle -> online [desktop]
+```
+
 ## Bot lifecycle
 
 Boot order in `src/index.js`:
@@ -131,8 +169,9 @@ MongoDB reconnection is handled by `mongoose` itself; `connected` / `disconnecte
 | ------------------ | ----------------------------------------------------------------------------------- |
 | `users_monitoring` | Discord users flagged for monitoring (per guild) with level, reason, alert channel. |
 | `activity_logs`    | Append-only log of monitored-user activity (messages, voice, member updates, etc.). |
+| `presence_logs`    | Append-only log of online/idle/dnd/offline status transitions per monitored user.   |
 
-Both collections have JSON Schema validators (`validationAction: "warn"`) and matching indexes
+All collections have JSON Schema validators (`validationAction: "warn"`) and matching indexes
 defined in `migrations/`. The `users_monitoring` collection enforces a unique
 `(discordUserId, guildId)` index.
 
