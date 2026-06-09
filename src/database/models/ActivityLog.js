@@ -20,6 +20,8 @@ export const ACTIVITY_TYPES = [
   'idle_timeout',
   'dm_reminder_sent',
   'dm_reminder_failed',
+  'dm_reminder_snoozed',
+  'reminder_snoozed',
 ];
 
 const activityLogSchema = new Schema(

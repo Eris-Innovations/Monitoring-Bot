@@ -71,6 +71,18 @@ const userMonitoringSchema = new Schema(
     idleTimeoutMs: { type: Number, default: null, min: 1 },
     lastIdleTimeoutAt: { type: Date, default: null },
     idleTimeoutCount: { type: Number, default: 0, min: 0 },
+
+    // ── Reminder snooze (DAM-10) ─────────────────────────────────────────
+    // A user is "currently snoozed" iff snoozedUntil != null && > now. Idle
+    // reminders are skipped while snoozed; the session counter is NOT bumped
+    // for snoozed fires so the user's quota stays intact for when the snooze
+    // expires. snoozedUntil is intentionally NOT cleared on expiry — we leave
+    // it for audit history; the time comparison handles it.
+    snoozedUntil: { type: Date, default: null },
+    snoozedAt: { type: Date, default: null },
+    snoozeReason: { type: String, default: null, maxlength: 64 },
+    lastSnoozeDurationMs: { type: Number, default: null, min: 0 },
+    snoozeCount: { type: Number, default: 0, min: 0 },
   },
   {
     timestamps: true,
@@ -84,6 +96,7 @@ userMonitoringSchema.index({ guildId: 1, currentStatus: 1 });
 userMonitoringSchema.index({ guildId: 1, lastSeenAt: -1 });
 userMonitoringSchema.index({ guildId: 1, isInGuild: 1 });
 userMonitoringSchema.index({ guildId: 1, joinedAt: -1 });
+userMonitoringSchema.index({ discordUserId: 1, snoozedUntil: 1 });
 
 export const UserMonitoring =
   mongoose.models.UserMonitoring || mongoose.model('UserMonitoring', userMonitoringSchema);

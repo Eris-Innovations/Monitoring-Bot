@@ -1,4 +1,4 @@
-import { Client, DiscordAPIError, GatewayIntentBits } from 'discord.js';
+import { Client, DiscordAPIError, GatewayIntentBits, Partials } from 'discord.js';
 import { config } from './config/index.js';
 import { logger } from './utils/logger.js';
 import { retryWithBackoff } from './utils/retry.js';
@@ -9,6 +9,7 @@ import { runStartupValidation, StartupValidationError } from './startup/validate
 import { deployCommands } from './services/commandDeployer.js';
 import { resetPresenceTrackerSingleton } from './services/presenceTracker.js';
 import { resetReminderServiceSingleton, setReminderClient } from './services/reminderService.js';
+import { resetSnoozeServiceSingleton } from './services/snoozeService.js';
 
 function isFatalLoginError(error) {
   if (error instanceof StartupValidationError) return true;
@@ -54,8 +55,9 @@ function installShutdownHandlers(client) {
     try {
       resetPresenceTrackerSingleton();
       resetReminderServiceSingleton();
+      resetSnoozeServiceSingleton();
     } catch (error) {
-      logger.error('Error disposing presence/reminder services', error);
+      logger.error('Error disposing presence/reminder/snooze services', error);
     }
     try {
       await client.destroy();
@@ -97,7 +99,21 @@ async function main() {
         'Ensure "SERVER MEMBERS INTENT" is ON in Developer Portal > Bot > "Privileged Gateway Intents".',
     );
   }
-  const client = new Client({ intents });
+
+  // DAM-10: DM reactions for snooze. Partials are required so reactions to
+  // messages from before this session's cache are still delivered (e.g. a user
+  // reacting to a DM the bot sent yesterday after a restart).
+  const partials = [];
+  if (config.snooze.enabled && config.snooze.reactEnabled) {
+    intents.push(GatewayIntentBits.DirectMessageReactions);
+    partials.push(Partials.Message, Partials.Channel, Partials.Reaction);
+    logger.info(
+      `Snooze react enabled (emoji ${config.snooze.emoji}) — requesting ` +
+        'DirectMessageReactions intent + Message/Channel/Reaction partials.',
+    );
+  }
+
+  const client = new Client({ intents, partials });
   setReminderClient(client);
 
   await loadCommands(client);

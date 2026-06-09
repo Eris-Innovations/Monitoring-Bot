@@ -69,7 +69,13 @@ function makeMockClient({ sendImpl } = {}) {
     send: async (payload) => {
       sends.push({ userId: id, payload });
       if (typeof sendImpl === 'function') return await sendImpl(id, payload);
-      return { id: `msg_${id}_${sends.length}`, channelId: `dm_${id}` };
+      return {
+        id: `msg_${id}_${sends.length}`,
+        channelId: `dm_${id}`,
+        // DAM-10: stub react so ReminderService's post-send call doesn't warn.
+        // The cooldown tests don't care about reactions (covered by test-snooze).
+        react: async () => ({}),
+      };
     },
   });
   const guild = {

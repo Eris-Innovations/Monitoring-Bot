@@ -194,16 +194,17 @@ export function makeDefaultIdleTimeoutHandler({
         );
       }
 
-      // Reminder count for THIS send is 1-based.
+      // Reminder count for THIS send attempt is 1-based.
       const reminderNumber = (session?.reminderCount ?? 0) + 1;
       const maxReminders = reminderOptions?.maxPerSession ?? 1;
 
       // DAM-8: send DM reminder as a side-effect. Failures are logged + persisted
       // to activity_logs inside the service, so they never crash the timer chain.
+      let sendResult = null;
       try {
         const svc = reminderService ?? getReminderService();
         if (svc?.hasClient?.()) {
-          await svc.sendIdleReminder({
+          sendResult = await svc.sendIdleReminder({
             discordUserId,
             guildId,
             timeoutMs,
@@ -219,6 +220,47 @@ export function makeDefaultIdleTimeoutHandler({
         }
       } catch (error) {
         log.error('idle-timer: reminderService.sendIdleReminder threw', error);
+      }
+
+      // DAM-10: snooze gate. If the user is currently snoozed, the reminder
+      // service returned `reason: 'snoozed'` and SKIPPED the DM. We treat this
+      // as a NON-fire from the session's perspective:
+      //   - reminderCount is NOT incremented (the user keeps their full quota
+      //     for when snooze expires)
+      //   - the next repeat is scheduled at `snoozedUntil` (clamped to >= the
+      //     normal interval) so we don't waste cycles polling during snooze
+      if (sendResult?.reason === 'snoozed') {
+        const msUntilSnoozeEnds = Math.max(
+          0,
+          (sendResult.snoozedUntil?.getTime?.() ?? 0) - Date.now(),
+        );
+        const nextDelay = Math.max(reminderOptions?.repeatIntervalMs ?? 0, msUntilSnoozeEnds);
+
+        if (
+          sessionTracker &&
+          scheduleNext &&
+          reminderOptions?.repeatIntervalMs > 0 &&
+          nextDelay > 0 &&
+          sessionTracker.has({ discordUserId, guildId }) &&
+          (session?.reminderCount ?? 0) < maxReminders
+        ) {
+          scheduleNext({
+            discordUserId,
+            guildId,
+            timeoutMs: nextDelay,
+            idleSince,
+            context: {
+              isRepeat: true,
+              reminderCount: session?.reminderCount ?? 0,
+              snoozedUntil: sendResult.snoozedUntil,
+            },
+          });
+          log.debug?.(
+            `idle-timer: snoozed — next attempt in ${nextDelay}ms ` +
+              `(snooze ends ${sendResult.snoozedUntil?.toISOString?.() ?? 'unknown'}).`,
+          );
+        }
+        return;
       }
 
       if (session) {

@@ -5,9 +5,11 @@ import { ActivityLog } from '../database/models/index.js';
 import {
   TEMPLATE_KEYS,
   buildIdleReminderVars,
+  formatDuration,
   getTemplate,
   renderTemplate,
 } from './reminderTemplates.js';
+import { getSnoozeService } from './snoozeService.js';
 
 // Discord API error codes we want to recognize as "user-side, do not retry".
 // https://discord.com/developers/docs/topics/opcodes-and-status-codes#json
@@ -29,13 +31,21 @@ export class ReminderService {
   constructor({
     client,
     activityLogModel = ActivityLog,
+    snoozeService = null, // lazy via getSnoozeService() if null
+    snoozeOptions = config.snooze,
     options = config.reminders,
     log = logger,
   } = {}) {
     this.client = client ?? null;
     this.ActivityLog = activityLogModel;
     this.options = options;
+    this.snoozeService = snoozeService;
+    this.snoozeOptions = snoozeOptions;
     this.logger = log;
+  }
+
+  resolveSnoozeService() {
+    return this.snoozeService ?? getSnoozeService();
   }
 
   setClient(client) {
@@ -132,6 +142,43 @@ export class ReminderService {
       return { delivered: false, reason: 'no-client' };
     }
 
+    // DAM-10: snooze gate. Honour an active snooze BEFORE doing any user
+    // resolution / template rendering / DM send. The handler interprets
+    // `reason: 'snoozed'` to skip the count increment AND schedule the next
+    // repeat at `snoozedUntil` instead of `repeatIntervalMs`.
+    if (this.snoozeOptions?.enabled) {
+      const snoozeSvc = this.resolveSnoozeService();
+      const snooze = await snoozeSvc.getSnoozeState({ discordUserId, guildId });
+      if (snooze.isSnoozed) {
+        const msRemaining = snooze.snoozedUntil.getTime() - Date.now();
+        await this.writeActivityLog({
+          activityType: 'dm_reminder_snoozed',
+          discordUserId,
+          guildId,
+          content: `DM skipped — user snoozed for another ${formatDuration(msRemaining)}.`,
+          metadata: {
+            template: 'idleReminder',
+            reason: 'snoozed',
+            snoozedUntil: snooze.snoozedUntil,
+            msRemaining,
+            reminderCount,
+            maxReminders,
+          },
+          timestamp: firedAt,
+        });
+        this.logger.info(
+          `DM reminder skipped (snoozed): user=${discordUserId} guild=${guildId} ` +
+            `until ${snooze.snoozedUntil.toISOString()} ` +
+            `(~${formatDuration(msRemaining)} remaining).`,
+        );
+        return {
+          delivered: false,
+          reason: 'snoozed',
+          snoozedUntil: snooze.snoozedUntil,
+        };
+      }
+    }
+
     const targets = await this.resolveTargets({ discordUserId, guildId });
     if (!targets) {
       await this.writeActivityLog({
@@ -197,6 +244,23 @@ export class ReminderService {
 
     try {
       const message = await user.send({ embeds: [embed] });
+
+      // DAM-10: add a clickable snooze emoji to the DM. Failures here are
+      // non-fatal — the DM itself went out, so the user can still snooze via
+      // any other channel (command, manual). We log and continue.
+      let reactionAdded = false;
+      if (this.snoozeOptions?.enabled && this.snoozeOptions?.reactEnabled) {
+        try {
+          await message.react(this.snoozeOptions.emoji);
+          reactionAdded = true;
+        } catch (reactErr) {
+          this.logger.warn(
+            `Could not add snooze reaction to DM ${message.id}: ` +
+              `${reactErr?.message ?? reactErr}`,
+          );
+        }
+      }
+
       await this.writeActivityLog({
         activityType: 'dm_reminder_sent',
         discordUserId,
@@ -211,6 +275,7 @@ export class ReminderService {
           channelId: message.channelId ?? message.channel?.id ?? null,
           reminderCount,
           maxReminders,
+          snoozeEmoji: reactionAdded ? this.snoozeOptions?.emoji : null,
           vars: { idleDurationMs: vars.idleDurationMs, timeoutMs: vars.timeoutMs },
         },
         timestamp: firedAt,
@@ -218,7 +283,8 @@ export class ReminderService {
       this.logger.info(
         `DM reminder sent: user=${discordUserId} guild=${guildId} ` +
           `[${reminderCount}/${maxReminders}] ` +
-          `(idle ${vars.idleDuration}, threshold ${vars.timeoutDuration}).`,
+          `(idle ${vars.idleDuration}, threshold ${vars.timeoutDuration})` +
+          `${reactionAdded ? ` [snooze: ${this.snoozeOptions.emoji}]` : ''}.`,
       );
       return { delivered: true, messageId: message.id, vars };
     } catch (error) {

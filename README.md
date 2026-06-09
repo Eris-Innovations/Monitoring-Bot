@@ -73,6 +73,8 @@ Monitoring-Bot/
 │   ├── events/                    # Discord event handlers (auto-loaded)
 │   │   ├── ready.js
 │   │   ├── interactionCreate.js
+│   │   ├── presenceUpdate.js
+│   │   ├── messageReactionAdd.js  # DAM-10 react-to-snooze
 │   │   ├── error.js / warn.js / invalidated.js
 │   │   └── shard*.js              # Reconnection lifecycle handlers
 │   ├── services/
@@ -82,7 +84,8 @@ Monitoring-Bot/
 │   │   ├── idleTimerManager.js         # In-memory per-user idle timers
 │   │   ├── reminderService.js          # DM reminder sender + failure logging
 │   │   ├── reminderTemplates.js        # Templates + placeholder rendering
-│   │   └── reminderSessionTracker.js   # Per-user reminder session state (DAM-9)
+│   │   ├── reminderSessionTracker.js   # Per-user reminder session state (DAM-9)
+│   │   └── snoozeService.js            # Reminder snooze state + react-to-snooze (DAM-10)
 │   ├── startup/
 │   │   └── validate.js            # Startup validation checks
 │   ├── utils/
@@ -476,6 +479,109 @@ Run `node scripts/test-reminder-cooldown.js` for a 68-assertion suite covering
 the session tracker, the full repeat loop with cap, count-reset on return,
 duplicate-fire protection, per-user scoping, repeat-interval-zero (DAM-8
 fallback), and the session-cleared-pre-fire race.
+
+## Reminder snooze (DAM-10)
+
+DAM-10 lets users say _"stop bothering me"_ for a configurable duration. The
+DAM-9 cooldown loop honours the snooze: while a user is snoozed, scheduled
+fires skip the DM, do **not** count against the session quota, and the next
+fire is intelligently re-scheduled to the moment the snooze expires.
+
+### Activation paths
+
+| Path                | How                                                                                                                 |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| **React on the DM** | Bot adds a clickable `🔕` emoji (configurable) to every reminder DM. Reacting back snoozes for the default duration |
+| **Programmatic**    | `SnoozeService.applySnooze({ discordUserId, guildId, durationMs, reason })` — used by future `/snooze` command      |
+| **Manual / DB**     | Set `snoozedUntil` on the `users_monitoring` row directly                                                           |
+
+The reactor → guild lookup is done by joining on `metadata.messageId`: every
+`dm_reminder_sent` row records the Discord message id, so when a reaction
+event arrives the service can recover the originating `(discordUserId, guildId)`
+from the activity log without any in-memory state.
+
+### How the cooldown loop honours snooze
+
+```
+T=0       user goes idle              → session.start, fire scheduled
+T=15min   timer fires (#1)            → DM #1 sent, snooze 🔕 reaction added
+T=15:30   user reacts 🔕              → snoozedUntil = T=45min30s (30 min default)
+T=20min   timer fires (#2)            → snooze gate trips:
+                                       • NO DM sent (reminderCount STILL 1)
+                                       • dm_reminder_snoozed audit row written
+                                       • next timer scheduled for ~T=45min30s
+                                         (max(repeatIntervalMs, msUntilSnoozeEnd))
+T=45min30s timer fires (#2 again)     → snooze expired → real DM sent (reminderCount=2)
+                                       → next timer scheduled at +repeatIntervalMs
+```
+
+Because `reminderCount` doesn't tick during snooze, the user's quota is
+preserved for when they un-snooze — a 30-minute snooze doesn't burn through
+the 3-DM cap.
+
+### Storage on `users_monitoring`
+
+| Field                  | Type     | Notes                                                      |
+| ---------------------- | -------- | ---------------------------------------------------------- |
+| `snoozedUntil`         | `Date`   | Source of truth. Snooze is active iff `snoozedUntil > now` |
+| `snoozedAt`            | `Date`   | When the snooze was most recently activated                |
+| `snoozeReason`         | `string` | `'react'`, `'manual'`, `'command'`, etc. — for analytics   |
+| `lastSnoozeDurationMs` | `number` | The clamped duration used for the most recent snooze       |
+| `snoozeCount`          | `number` | Lifetime counter, `$inc`'d each `applySnooze`              |
+
+A composite index on `{ discordUserId: 1, snoozedUntil: 1 }` keeps the
+per-send snooze check fast.
+
+### Configuration knobs
+
+| Env                    | Default    | Purpose                                                                    |
+| ---------------------- | ---------- | -------------------------------------------------------------------------- |
+| `SNOOZE_ENABLED`       | `true`     | Master switch. When `false`, neither the gate nor the reaction is wired    |
+| `SNOOZE_REACT_ENABLED` | `true`     | Should the bot add `🔕` to every reminder DM and listen for it?            |
+| `SNOOZE_EMOJI`         | `🔕`       | Single Unicode emoji used for both the bot's click-hint and incoming match |
+| `SNOOZE_DEFAULT_MS`    | `1800000`  | Duration applied when no explicit `durationMs` is given (e.g. on react)    |
+| `SNOOZE_MIN_MS`        | `60000`    | Floor for any snooze request                                               |
+| `SNOOZE_MAX_MS`        | `86400000` | Ceiling (default 24h)                                                      |
+
+### Intent + partials
+
+When `SNOOZE_REACT_ENABLED=true`, the bot additionally requests:
+
+- `GatewayIntentBits.DirectMessageReactions` — receive reaction events in DMs
+- `Partials.Message`, `Partials.Channel`, `Partials.Reaction` — required so
+  reactions on DMs the bot sent in a _previous_ session (i.e. before this
+  process started) are still delivered. discord.js only delivers events for
+  cached entities by default.
+
+No additional Developer Portal toggles are required — DM reactions are an
+unprivileged intent.
+
+### Activity logging
+
+| Activity type         | Written when                                                              |
+| --------------------- | ------------------------------------------------------------------------- |
+| `reminder_snoozed`    | Snooze is applied (via react or any other path). Lifetime activation log  |
+| `dm_reminder_snoozed` | A scheduled DM fire was skipped because the user was snoozed at fire time |
+| `dm_reminder_sent`    | Includes `metadata.snoozeEmoji` when the post-send reaction was added     |
+
+### Failure modes
+
+- `message.react()` failure (e.g. user blocked the bot mid-DM) is logged as
+  a `warn` and otherwise non-fatal — the DM itself succeeded.
+- Reactions on messages the bot didn't send are silently ignored — the
+  `activity_logs.metadata.messageId` lookup returns `null`.
+- Mismatched reactor (reactor ≠ original DM recipient) is logged as a `warn`
+  and ignored — a defensive guard against forged/synthetic events.
+- `applySnooze` on a user with no `users_monitoring` row warns and no-ops
+  (no audit row is written to avoid orphan history).
+
+Run `node scripts/test-snooze.js` for a 71-assertion suite covering
+`clampSnoozeDuration` / `isSnoozedAt` pure helpers, `SnoozeService` against
+the live MongoDB (apply / state / clear / clamping / missing user), the
+react → snooze flow (happy path, wrong reactor, unknown message, disabled
+config), the `ReminderService` snooze gate (skip + audit row + react not
+added), and the full cooldown integration where a user snoozes mid-session
+and the next fire is smart-rescheduled to the snooze expiry.
 
 ## Bot lifecycle
 

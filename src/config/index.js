@@ -65,6 +65,16 @@ function loadConfig() {
       // transitions out of idle.
       maxPerSession: Math.max(1, parseInt10(process.env.REMINDER_MAX_PER_SESSION, 3)),
     },
+    snooze: {
+      enabled: parseBool(process.env.SNOOZE_ENABLED, true),
+      // When true, the bot adds a clickable react-emoji to every reminder DM.
+      // Reacting back applies the snooze.
+      reactEnabled: parseBool(process.env.SNOOZE_REACT_ENABLED, true),
+      emoji: process.env.SNOOZE_EMOJI || '🔕',
+      defaultDurationMs: Math.max(1, parseInt10(process.env.SNOOZE_DEFAULT_MS, 30 * 60 * 1000)),
+      minDurationMs: Math.max(1, parseInt10(process.env.SNOOZE_MIN_MS, 60 * 1000)),
+      maxDurationMs: Math.max(1, parseInt10(process.env.SNOOZE_MAX_MS, 24 * 60 * 60 * 1000)),
+    },
     idleTimer: {
       enabled: parseBool(process.env.IDLE_TIMER_ENABLED, true),
       // Default idle timeout when users_monitoring.idleTimeoutMs is unset.

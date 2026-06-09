@@ -64,6 +64,10 @@ function makeMockClient({ sendBehaviors }) {
         id: `msg_${id}`,
         channelId: `dm_${id}`,
         channel: { id: `dm_${id}` },
+        // DAM-10: ReminderService.sendIdleReminder calls message.react after
+        // a successful send. The reminder-service test suite doesn't care
+        // about reaction wiring (covered by test-snooze.js), so just stub.
+        react: async () => ({}),
       };
     },
   });
