@@ -54,6 +54,16 @@ function loadConfig() {
       // (for audit). Useful in CI/staging where you want to exercise the flow without
       // actually pinging users.
       dryRun: parseBool(process.env.REMINDERS_DRY_RUN, false),
+      // DAM-9: how often to repeat the DM while the user remains idle. 0 disables
+      // repeats — only the initial reminder fires (i.e. DAM-8 behaviour).
+      repeatIntervalMs: Math.max(
+        0,
+        parseInt10(process.env.REMINDER_REPEAT_INTERVAL_MS, 5 * 60 * 1000),
+      ),
+      // DAM-9: maximum DM reminders per idle session. Clamped to >=1 so the initial
+      // DM always has a chance to fire. The session counter resets when the user
+      // transitions out of idle.
+      maxPerSession: Math.max(1, parseInt10(process.env.REMINDER_MAX_PER_SESSION, 3)),
     },
     idleTimer: {
       enabled: parseBool(process.env.IDLE_TIMER_ENABLED, true),

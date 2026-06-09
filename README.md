@@ -76,12 +76,13 @@ Monitoring-Bot/
 │   │   ├── error.js / warn.js / invalidated.js
 │   │   └── shard*.js              # Reconnection lifecycle handlers
 │   ├── services/
-│   │   ├── commandDeployer.js     # Shared command registration logic
-│   │   ├── presenceTracker.js     # presenceUpdate handler + idle timers
+│   │   ├── commandDeployer.js          # Shared command registration logic
+│   │   ├── presenceTracker.js          # presenceUpdate handler + idle timers
 │   │   ├── memberLifecycleTracker.js
-│   │   ├── idleTimerManager.js    # In-memory per-user idle timers
-│   │   ├── reminderService.js     # DM reminder sender + failure logging
-│   │   └── reminderTemplates.js   # Templates + placeholder rendering
+│   │   ├── idleTimerManager.js         # In-memory per-user idle timers
+│   │   ├── reminderService.js          # DM reminder sender + failure logging
+│   │   ├── reminderTemplates.js        # Templates + placeholder rendering
+│   │   └── reminderSessionTracker.js   # Per-user reminder session state (DAM-9)
 │   ├── startup/
 │   │   └── validate.js            # Startup validation checks
 │   ├── utils/
@@ -384,6 +385,97 @@ pure template rendering, env overrides, error classification, the success
 path, all failure paths (`50007`, `10013`, resolve-fail), bot short-circuit,
 disabled/dry-run/no-client modes — all against the live MongoDB but with a
 mocked Discord client.
+
+## Reminder cooldown & repetition (DAM-9)
+
+DAM-8 sends one DM per idle timeout. DAM-9 builds on top of that to repeat the
+DM at a configurable cadence — until the user comes back, or a per-session cap
+is reached.
+
+### The session model
+
+The unit of state is an **idle reminder session**, owned by
+`src/services/reminderSessionTracker.js`. A session is:
+
+| Lifecycle event                  | Effect                                                                                         |
+| -------------------------------- | ---------------------------------------------------------------------------------------------- |
+| User transitions **into** idle   | `sessions.start({ userId, guildId, idleSince })` → fresh session with `reminderCount=0`        |
+| Each timer fire                  | Handler increments `reminderCount`, sends DM, schedules next fire (or marks `maxReached=true`) |
+| User transitions **out of** idle | `sessions.clear({ userId, guildId })` → session removed. Next idle entry starts a fresh count  |
+| Bot shutdown                     | `sessions.dispose()` clears all (sessions are in-memory only, like idle timers)                |
+
+Sessions live entirely in process memory — they intentionally do **not** survive
+a bot restart, mirroring `IdleTimerManager`'s lifetime. On restart, idle users
+get a fresh first-fire window from their next `presenceUpdate`.
+
+### Reminder cadence
+
+```
+T=0       user goes idle              → session.start, timer scheduled for idleTimeoutMs
+T=15min   timer fires (#1)            → idle_timeout audit row written
+                                       → DM reminder #1 sent  (reminderCount=1)
+                                       → next timer scheduled for repeatIntervalMs
+T=20min   timer fires (#2)            → DM reminder #2 sent  (reminderCount=2)
+                                       → next timer scheduled
+T=25min   timer fires (#3)            → DM reminder #3 sent  (reminderCount=3 == max)
+                                       → session.maxReached=true; NO further repeats
+T=30min   user goes online            → session.clear; counter reset
+T=45min   user goes idle again        → fresh session with reminderCount=0; cycle restarts
+```
+
+Note that **the `idle_timeout` activity_log row is written exactly once per
+session** (on the first fire). Subsequent repeats only emit `dm_reminder_sent`
+(or `dm_reminder_failed`) rows. This keeps the `idleTimeoutCount` field on
+`users_monitoring` semantically a "number of idle events", not "number of DMs".
+
+### Duplicate-fire protection
+
+Every session has an `inFlight: boolean`. The handler:
+
+1. Sets `inFlight = true` at the start
+2. Awaits the DM send
+3. Sets `inFlight = false` in a `finally`
+
+If a second invocation of the handler arrives while the first is still running
+(e.g. a stuck microtask, a test race), it sees `inFlight === true` and bails
+without sending or incrementing the count. In normal production flow this
+never triggers — `IdleTimerManager` only schedules one timer per `(guild,
+user)` key, and async handlers serialize naturally — but it makes the system
+forgiving.
+
+There's also a defensive "session was cleared while we were sending" check: if
+the user transitions out of idle _during_ the DM send (in the await), the next
+scheduling step skips, because `sessionTracker.has()` returns false.
+
+### Configuration knobs
+
+| Env                           | Default          | Purpose                                                                                  |
+| ----------------------------- | ---------------- | ---------------------------------------------------------------------------------------- |
+| `REMINDER_REPEAT_INTERVAL_MS` | `300000` (5 min) | How long to wait between repeats. `0` disables repeats — only the initial DM fires       |
+| `REMINDER_MAX_PER_SESSION`    | `3`              | Max DMs per idle session. Clamped to `>=1`. Counter resets on idle → non-idle transition |
+
+The `REMINDERS_ENABLED` and `REMINDERS_DRY_RUN` flags from DAM-8 still apply —
+when disabled / dry-run, repeats still get _scheduled_ (and the audit trail
+still records the would-be sends), but no DM goes out.
+
+### Template additions
+
+`{reminderCount}` and `{maxReminders}` are now available in
+`REMINDER_IDLE_TITLE` / `REMINDER_IDLE_BODY` / `REMINDER_IDLE_FOOTER` so
+templates can show "this is reminder 2 of 3":
+
+```
+REMINDER_IDLE_TITLE=Idle reminder ({reminderCount}/{maxReminders})
+```
+
+`metadata.reminderCount` and `metadata.maxReminders` are also stamped onto
+every `dm_reminder_sent` / `dm_reminder_failed` activity_log row, so you can
+aggregate "how often did we hit the cap?" queries without rebuilding state.
+
+Run `node scripts/test-reminder-cooldown.js` for a 68-assertion suite covering
+the session tracker, the full repeat loop with cap, count-reset on return,
+duplicate-fire protection, per-user scoping, repeat-interval-zero (DAM-8
+fallback), and the session-cleared-pre-fire race.
 
 ## Bot lifecycle
 

@@ -201,6 +201,9 @@ async function integrationTests() {
       minTimeoutMs: 10,
       maxTimeoutMs: 60_000,
     },
+    // DAM-7 contract: one fire, one removal. DAM-9 repeats are covered by
+    // test-reminder-cooldown.js — disable them here to keep this suite focused.
+    reminderOptions: { enabled: true, dryRun: false, repeatIntervalMs: 0, maxPerSession: 1 },
   });
 
   // AC: Start timer when user becomes idle

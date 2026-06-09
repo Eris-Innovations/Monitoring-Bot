@@ -3,6 +3,7 @@ import { logger } from '../utils/logger.js';
 import { ActivityLog, PresenceLog, UserMonitoring } from '../database/models/index.js';
 import { IdleTimerManager } from './idleTimerManager.js';
 import { getReminderService } from './reminderService.js';
+import { ReminderSessionTracker } from './reminderSessionTracker.js';
 
 const VALID_STATUSES = new Set(['online', 'idle', 'dnd', 'offline']);
 
@@ -103,63 +104,161 @@ export function buildActivityLogEntry(transition) {
 }
 
 /**
- * Default onTimeout handler: persists an `idle_timeout` activity log and
- * bumps the user's monitoring record counters. Exposed so tests can stub it.
+ * Default onTimeout handler. Each fire:
+ *   1. (First fire only — `session.reminderCount === 0`) writes the `idle_timeout`
+ *      audit row + bumps `users_monitoring.idleTimeoutCount`. Subsequent repeats
+ *      do NOT re-write this audit row (one per idle session).
+ *   2. Sends a DM via `reminderService.sendIdleReminder()` with the 1-based
+ *      `reminderCount` (failures are logged + persisted inside the service).
+ *   3. (DAM-9) If `reminderCount < maxPerSession` AND the user is still in
+ *      `idle` (session still present), schedules the next fire via
+ *      `scheduleNext()` at `repeatIntervalMs`. Otherwise marks `maxReached`.
+ *
+ * Dedup (DAM-9): if `session.inFlight === true`, the handler returns early.
+ * In normal flow this never happens (`IdleTimerManager` only schedules one
+ * timer per key, and the handler is async-serialized), but it's cheap insurance
+ * against duplicate fires from stuck microtasks or test races.
  */
 export function makeDefaultIdleTimeoutHandler({
   activityLogModel = ActivityLog,
   userMonitoringModel = UserMonitoring,
   reminderService = null, // lazy-resolved via getReminderService() if null
+  sessionTracker = null,
+  scheduleNext = null,
+  reminderOptions = config.reminders,
   log = logger,
 } = {}) {
   return async ({ discordUserId, guildId, timeoutMs, idleSince, firedAt }) => {
     const idleForMs = firedAt.getTime() - (idleSince?.getTime?.() ?? firedAt.getTime());
 
-    const [activityResult, monitoringResult] = await Promise.allSettled([
-      activityLogModel.create({
-        discordUserId,
-        guildId,
-        activityType: 'idle_timeout',
-        channelId: null,
-        channelName: null,
-        content: `Idle timeout fired (${Math.round(timeoutMs / 1000)}s threshold)`,
-        metadata: { timeoutMs, idleSince, idleForMs },
-        timestamp: firedAt,
-      }),
-      userMonitoringModel.updateOne(
-        { discordUserId, guildId },
-        {
-          $set: { lastIdleTimeoutAt: firedAt },
-          $inc: { idleTimeoutCount: 1 },
-        },
-      ),
-    ]);
+    const session = sessionTracker?.get({ discordUserId, guildId }) ?? null;
 
-    if (activityResult.status === 'rejected') {
-      log.error('idle-timer: failed to write activity_log row', activityResult.reason);
-    }
-    if (monitoringResult.status === 'rejected') {
-      log.error('idle-timer: failed to update users_monitoring', monitoringResult.reason);
+    // Defensive: timer fired but the session has already been cleared (user
+    // came back between schedule and fire). Skip cleanly.
+    if (sessionTracker && !session) {
+      log.debug?.(
+        `idle-timer: no reminder session for ${guildId}:${discordUserId}, ` +
+          `skipping (user likely returned before fire).`,
+      );
+      return;
     }
 
-    log.warn(
-      `Idle timeout: user=${discordUserId} guild=${guildId} ` +
-        `idle for ~${Math.round(idleForMs / 1000)}s (threshold=${Math.round(timeoutMs / 1000)}s)`,
-    );
+    // Dedup: another handler invocation for this user is already running.
+    if (session?.inFlight) {
+      log.warn(
+        `idle-timer: duplicate fire for ${guildId}:${discordUserId} ` +
+          `(previous handler still in-flight) — skipping.`,
+      );
+      return;
+    }
+    if (session) session.inFlight = true;
 
-    // DAM-8: send DM reminder as a side-effect. Failures are logged + persisted
-    // to activity_logs inside the service, so they never crash the timer chain.
     try {
-      const svc = reminderService ?? getReminderService();
-      if (svc?.hasClient?.()) {
-        await svc.sendIdleReminder({ discordUserId, guildId, timeoutMs, idleSince, firedAt });
-      } else {
-        log.debug?.(
-          `Skipping DM reminder for user=${discordUserId} — reminder service has no client.`,
+      const isFirstFire = !session || session.reminderCount === 0;
+
+      // First fire of an idle session → write the canonical `idle_timeout` audit row
+      // and bump the lifetime counter on `users_monitoring`. Repeats skip this so
+      // we don't double-count the same idle event.
+      if (isFirstFire) {
+        const [activityResult, monitoringResult] = await Promise.allSettled([
+          activityLogModel.create({
+            discordUserId,
+            guildId,
+            activityType: 'idle_timeout',
+            channelId: null,
+            channelName: null,
+            content: `Idle timeout fired (${Math.round(timeoutMs / 1000)}s threshold)`,
+            metadata: { timeoutMs, idleSince, idleForMs },
+            timestamp: firedAt,
+          }),
+          userMonitoringModel.updateOne(
+            { discordUserId, guildId },
+            {
+              $set: { lastIdleTimeoutAt: firedAt },
+              $inc: { idleTimeoutCount: 1 },
+            },
+          ),
+        ]);
+
+        if (activityResult.status === 'rejected') {
+          log.error('idle-timer: failed to write activity_log row', activityResult.reason);
+        }
+        if (monitoringResult.status === 'rejected') {
+          log.error('idle-timer: failed to update users_monitoring', monitoringResult.reason);
+        }
+
+        log.warn(
+          `Idle timeout: user=${discordUserId} guild=${guildId} ` +
+            `idle for ~${Math.round(idleForMs / 1000)}s ` +
+            `(threshold=${Math.round(timeoutMs / 1000)}s)`,
         );
       }
-    } catch (error) {
-      log.error('idle-timer: reminderService.sendIdleReminder threw', error);
+
+      // Reminder count for THIS send is 1-based.
+      const reminderNumber = (session?.reminderCount ?? 0) + 1;
+      const maxReminders = reminderOptions?.maxPerSession ?? 1;
+
+      // DAM-8: send DM reminder as a side-effect. Failures are logged + persisted
+      // to activity_logs inside the service, so they never crash the timer chain.
+      try {
+        const svc = reminderService ?? getReminderService();
+        if (svc?.hasClient?.()) {
+          await svc.sendIdleReminder({
+            discordUserId,
+            guildId,
+            timeoutMs,
+            idleSince,
+            firedAt,
+            reminderCount: reminderNumber,
+            maxReminders,
+          });
+        } else {
+          log.debug?.(
+            `Skipping DM reminder for user=${discordUserId} — reminder service has no client.`,
+          );
+        }
+      } catch (error) {
+        log.error('idle-timer: reminderService.sendIdleReminder threw', error);
+      }
+
+      if (session) {
+        session.reminderCount = reminderNumber;
+        session.lastSendAt = firedAt;
+      }
+
+      // DAM-9: schedule the next repeat — but only if (a) we have a tracker +
+      // scheduler wired, (b) the user is STILL idle (session present), (c)
+      // repeats aren't disabled (interval > 0), and (d) we haven't hit the cap.
+      // The `has()` check on the tracker is the dedup against "user resumed
+      // during the await above" — applyIdleTimer would've cleared the session.
+      if (
+        sessionTracker &&
+        scheduleNext &&
+        reminderOptions?.repeatIntervalMs > 0 &&
+        sessionTracker.has({ discordUserId, guildId })
+      ) {
+        if (reminderNumber < maxReminders) {
+          scheduleNext({
+            discordUserId,
+            guildId,
+            timeoutMs: reminderOptions.repeatIntervalMs,
+            idleSince,
+            context: { isRepeat: true, reminderCount: reminderNumber },
+          });
+          log.debug?.(
+            `idle-timer: scheduled repeat ${reminderNumber + 1}/${maxReminders} ` +
+              `for ${guildId}:${discordUserId} in ${reminderOptions.repeatIntervalMs}ms.`,
+          );
+        } else if (session && !session.maxReached) {
+          session.maxReached = true;
+          log.info(
+            `Reminder cap reached for ${guildId}:${discordUserId} ` +
+              `(${reminderNumber}/${maxReminders}). No further repeats this session.`,
+          );
+        }
+      }
+    } finally {
+      if (session) session.inFlight = false;
     }
   };
 }
@@ -171,7 +270,9 @@ export class PresenceTracker {
     activityLogModel = ActivityLog,
     options = config.presence,
     idleTimerOptions = config.idleTimer,
+    reminderOptions = config.reminders,
     idleTimerManager,
+    reminderSessionTracker,
     onIdleTimeout,
     log = logger,
   } = {}) {
@@ -179,23 +280,37 @@ export class PresenceTracker {
     this.UserMonitoring = userMonitoringModel;
     this.ActivityLog = activityLogModel;
     this.options = options;
+    this.reminderOptions = reminderOptions;
     this.logger = log;
     this.monitoredCache = new Map();
+
+    // DAM-9: per-user reminder session tracker. Owns reminderCount / maxReached
+    // / inFlight state; lifecycle is driven by applyIdleTimer().
+    this.sessions = reminderSessionTracker ?? new ReminderSessionTracker({ log });
 
     if (idleTimerManager) {
       this.idleTimers = idleTimerManager;
     } else if (idleTimerOptions?.enabled) {
+      // Two-phase wiring: build the manager with a placeholder onTimeout, then
+      // build the handler with a closure over `this.idleTimers.start` so it can
+      // schedule repeats, then assign the handler back. `IdleTimerManager` reads
+      // `this.onTimeout` at fire time so late-binding is safe.
       this.idleTimers = new IdleTimerManager({
         options: idleTimerOptions,
-        onTimeout:
-          onIdleTimeout ??
-          makeDefaultIdleTimeoutHandler({
-            activityLogModel,
-            userMonitoringModel,
-            log,
-          }),
+        onTimeout: () => {},
         log,
       });
+      this.idleTimers.onTimeout =
+        onIdleTimeout ??
+        makeDefaultIdleTimeoutHandler({
+          activityLogModel,
+          userMonitoringModel,
+          sessionTracker: this.sessions,
+          reminderOptions: this.reminderOptions,
+          scheduleNext: ({ discordUserId, guildId, timeoutMs, idleSince, context }) =>
+            this.idleTimers.start({ discordUserId, guildId, timeoutMs, idleSince, context }),
+          log,
+        });
     } else {
       this.idleTimers = null;
     }
@@ -258,27 +373,31 @@ export class PresenceTracker {
 
   /**
    * Drive the idle timer based on the transition:
-   *   - transitioning TO 'idle'     → start a timer (replaces any existing one)
-   *   - transitioning OUT OF 'idle' → cancel any pending timer
+   *   - transitioning TO 'idle'     → start a reminder session + timer
+   *   - transitioning OUT OF 'idle' → cancel timer + clear reminder session
+   *
+   * DAM-9: clearing the session on resume is what "reset reminder count on
+   * return" means — the next idle entry starts a fresh `reminderCount=0`.
    * Practical interpretation of the AC "cancel when user returns online" —
    * any non-idle status (online/dnd/offline) cancels.
    */
   applyIdleTimer(transition, monitoringRecord) {
     if (!this.idleTimers) return;
 
-    if (transition.currentStatus === 'idle') {
+    const { discordUserId, guildId, currentStatus, previousStatus, timestamp } = transition;
+
+    if (currentStatus === 'idle') {
+      this.sessions.start({ discordUserId, guildId, idleSince: timestamp });
       this.idleTimers.start({
-        discordUserId: transition.discordUserId,
-        guildId: transition.guildId,
+        discordUserId,
+        guildId,
         timeoutMs: monitoringRecord?.idleTimeoutMs ?? undefined,
-        idleSince: transition.timestamp,
-        context: { previousStatus: transition.previousStatus },
+        idleSince: timestamp,
+        context: { previousStatus, isRepeat: false },
       });
     } else {
-      this.idleTimers.cancel({
-        discordUserId: transition.discordUserId,
-        guildId: transition.guildId,
-      });
+      this.idleTimers.cancel({ discordUserId, guildId });
+      this.sessions.clear({ discordUserId, guildId });
     }
   }
 
@@ -308,9 +427,10 @@ export class PresenceTracker {
     return result;
   }
 
-  /** Clears any pending idle timers. Call on shutdown. */
+  /** Clears any pending idle timers + reminder sessions. Call on shutdown. */
   dispose() {
     if (this.idleTimers) this.idleTimers.dispose();
+    this.sessions.dispose();
     this.monitoredCache.clear();
   }
 }

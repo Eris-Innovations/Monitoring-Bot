@@ -83,12 +83,17 @@ export function buildIdleReminderVars({
   idleSince,
   firedAt,
   botUser,
+  reminderCount,
+  maxReminders,
 }) {
   const firedAtDate = firedAt instanceof Date ? firedAt : new Date(firedAt ?? Date.now());
   const idleSinceDate =
     idleSince instanceof Date ? idleSince : idleSince ? new Date(idleSince) : firedAtDate;
   const idleForMs = Math.max(0, firedAtDate.getTime() - idleSinceDate.getTime());
   const firedUnix = Math.floor(firedAtDate.getTime() / 1000);
+
+  const safeReminderCount = Number.isFinite(reminderCount) && reminderCount > 0 ? reminderCount : 1;
+  const safeMaxReminders = Number.isFinite(maxReminders) && maxReminders > 0 ? maxReminders : 1;
 
   return {
     username: user?.username ?? 'there',
@@ -103,5 +108,7 @@ export function buildIdleReminderVars({
     firedAt: firedAtDate.toISOString(),
     firedAtTimestamp: `<t:${firedUnix}:R>`,
     botName: botUser?.username ?? 'Monitoring Bot',
+    reminderCount: safeReminderCount,
+    maxReminders: safeMaxReminders,
   };
 }

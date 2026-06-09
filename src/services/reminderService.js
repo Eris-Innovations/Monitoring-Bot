@@ -113,8 +113,19 @@ export class ReminderService {
    * Send a DM idle reminder. Returns:
    *   { delivered: true,  messageId,  vars }                  on success
    *   { delivered: false, reason, errorCode?, vars }          on failure / skip
+   *
+   * `reminderCount` / `maxReminders` (DAM-9) are 1-based and default to `1, 1`
+   * so legacy callers (a single one-shot reminder) keep their existing behaviour.
    */
-  async sendIdleReminder({ discordUserId, guildId, timeoutMs, idleSince, firedAt }) {
+  async sendIdleReminder({
+    discordUserId,
+    guildId,
+    timeoutMs,
+    idleSince,
+    firedAt,
+    reminderCount = 1,
+    maxReminders = 1,
+  }) {
     if (!this.options.enabled) return { delivered: false, reason: 'disabled' };
     if (!this.client) {
       this.logger.warn('reminderService.sendIdleReminder called before client was attached.');
@@ -128,7 +139,12 @@ export class ReminderService {
         discordUserId,
         guildId,
         content: 'Idle reminder DM skipped — could not resolve user/guild.',
-        metadata: { template: 'idleReminder', reason: 'resolve-failed' },
+        metadata: {
+          template: 'idleReminder',
+          reason: 'resolve-failed',
+          reminderCount,
+          maxReminders,
+        },
         timestamp: firedAt,
       });
       return { delivered: false, reason: 'resolve-failed' };
@@ -149,6 +165,8 @@ export class ReminderService {
       idleSince,
       firedAt,
       botUser: this.client.user,
+      reminderCount,
+      maxReminders,
     });
     const { embed, title, body, footer } = this.buildIdleReminderMessage(vars);
 
@@ -158,11 +176,21 @@ export class ReminderService {
         discordUserId,
         guildId,
         content: `[DRY RUN] ${title}`,
-        metadata: { template: 'idleReminder', dryRun: true, title, body, footer, vars },
+        metadata: {
+          template: 'idleReminder',
+          dryRun: true,
+          title,
+          body,
+          footer,
+          vars,
+          reminderCount,
+          maxReminders,
+        },
         timestamp: firedAt,
       });
       this.logger.info(
-        `DM reminder (dry-run): user=${discordUserId} guild=${guildId} title="${title}"`,
+        `DM reminder (dry-run): user=${discordUserId} guild=${guildId} ` +
+          `[${reminderCount}/${maxReminders}] title="${title}"`,
       );
       return { delivered: false, reason: 'dry-run', vars };
     }
@@ -181,12 +209,15 @@ export class ReminderService {
           footer,
           messageId: message.id,
           channelId: message.channelId ?? message.channel?.id ?? null,
+          reminderCount,
+          maxReminders,
           vars: { idleDurationMs: vars.idleDurationMs, timeoutMs: vars.timeoutMs },
         },
         timestamp: firedAt,
       });
       this.logger.info(
         `DM reminder sent: user=${discordUserId} guild=${guildId} ` +
+          `[${reminderCount}/${maxReminders}] ` +
           `(idle ${vars.idleDuration}, threshold ${vars.timeoutDuration}).`,
       );
       return { delivered: true, messageId: message.id, vars };
@@ -202,6 +233,8 @@ export class ReminderService {
           errorCode: code,
           httpStatus: status,
           unreachable,
+          reminderCount,
+          maxReminders,
           vars: { idleDurationMs: vars.idleDurationMs, timeoutMs: vars.timeoutMs },
         },
         timestamp: firedAt,
@@ -209,11 +242,12 @@ export class ReminderService {
       if (unreachable) {
         this.logger.warn(
           `DM reminder skipped (user unreachable, code=${code}): ` +
-            `user=${discordUserId} guild=${guildId}`,
+            `user=${discordUserId} guild=${guildId} [${reminderCount}/${maxReminders}]`,
         );
       } else {
         this.logger.error(
-          `DM reminder failed (code=${code}, status=${status}): user=${discordUserId} guild=${guildId}`,
+          `DM reminder failed (code=${code}, status=${status}): ` +
+            `user=${discordUserId} guild=${guildId} [${reminderCount}/${maxReminders}]`,
           error,
         );
       }
