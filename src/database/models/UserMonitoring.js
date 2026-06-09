@@ -52,6 +52,16 @@ const userMonitoringSchema = new Schema(
     lastStatusChangeAt: { type: Date, default: null },
     statusCounts: { type: statusCountsSchema, default: () => ({}) },
     totalTransitions: { type: Number, default: 0, min: 0 },
+
+    // ── Member lifecycle (DAM-6) ─────────────────────────────────────────
+    isInGuild: { type: Boolean, default: false },
+    firstSeenAt: { type: Date, default: null },
+    joinedAt: { type: Date, default: null },
+    leftAt: { type: Date, default: null },
+    joinCount: { type: Number, default: 0, min: 0 },
+    leaveCount: { type: Number, default: 0, min: 0 },
+    isBot: { type: Boolean, default: false },
+    autoRegistered: { type: Boolean, default: false },
   },
   {
     timestamps: true,
@@ -63,6 +73,8 @@ userMonitoringSchema.index({ discordUserId: 1, guildId: 1 }, { unique: true });
 userMonitoringSchema.index({ guildId: 1, monitoringEnabled: 1 });
 userMonitoringSchema.index({ guildId: 1, currentStatus: 1 });
 userMonitoringSchema.index({ guildId: 1, lastSeenAt: -1 });
+userMonitoringSchema.index({ guildId: 1, isInGuild: 1 });
+userMonitoringSchema.index({ guildId: 1, joinedAt: -1 });
 
 export const UserMonitoring =
   mongoose.models.UserMonitoring || mongoose.model('UserMonitoring', userMonitoringSchema);

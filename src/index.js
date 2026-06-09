@@ -74,11 +74,19 @@ async function main() {
   await runStartupValidation();
 
   const intents = [GatewayIntentBits.Guilds];
+  const needsGuildMembers = config.presence.enabled || config.members.enabled;
   if (config.presence.enabled) {
-    intents.push(GatewayIntentBits.GuildPresences, GatewayIntentBits.GuildMembers);
+    intents.push(GatewayIntentBits.GuildPresences);
     logger.info(
-      'Presence tracking enabled — requesting privileged intents (GuildPresences, GuildMembers). ' +
-        'Ensure both are toggled ON in Developer Portal > Bot > "Privileged Gateway Intents".',
+      'Presence tracking enabled — requesting privileged GuildPresences intent. ' +
+        'Ensure "PRESENCE INTENT" is ON in Developer Portal > Bot > "Privileged Gateway Intents".',
+    );
+  }
+  if (needsGuildMembers) {
+    intents.push(GatewayIntentBits.GuildMembers);
+    logger.info(
+      'Member/presence tracking enabled — requesting privileged GuildMembers intent. ' +
+        'Ensure "SERVER MEMBERS INTENT" is ON in Developer Portal > Bot > "Privileged Gateway Intents".',
     );
   }
   const client = new Client({ intents });

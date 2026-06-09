@@ -164,6 +164,75 @@ against the configured MongoDB.
 [INFO] Presence: user=100000000000000001 guild=000000000000000001 idle -> online [desktop]
 ```
 
+## Member lifecycle monitoring (DAM-6)
+
+`src/events/guildMemberAdd.js` and `src/events/guildMemberRemove.js` (auto-loaded) forward
+events to `src/services/memberLifecycleTracker.js`. The same `GuildMembers` privileged
+intent that presence tracking requires is reused here.
+
+### Join (`guildMemberAdd`)
+
+When `AUTO_REGISTER_NEW_MEMBERS=true` (default):
+
+1. **Upsert** the user into `users_monitoring` — atomic single-document operation, safe for
+   first-join and rejoin alike:
+   - `$set`: `isInGuild=true`, `joinedAt`, clears `leftAt`, refreshes `username`/`displayName`/`isBot`
+   - `$setOnInsert` (only on first ever join): `firstSeenAt`, `autoRegistered=true`,
+     `monitoringEnabled=AUTO_MONITOR_NEW_MEMBERS` (default `false`), default monitoring
+     fields, `tags: ['auto-registered']`
+   - `$inc`: `joinCount += 1`
+2. **Insert** a `member_join` row into `activity_logs` with metadata including
+   `accountCreatedAt` and `accountAgeMs` (useful for raid/sockpuppet detection).
+
+If `AUTO_REGISTER_NEW_MEMBERS=false`, step 1 is skipped — the activity log row still gets
+written, so you retain an audit trail without polluting `users_monitoring`.
+
+### Leave (`guildMemberRemove`) — soft remove by default
+
+The default behaviour is **never delete data** — monitoring history is the whole point
+of the bot. On leave, the tracker:
+
+1. `$set` `isInGuild=false`, stamps `leftAt`, forces `currentStatus='offline'`
+2. `$inc` `leaveCount += 1`
+3. Writes a `member_leave` row to `activity_logs`
+
+The `users_monitoring` row remains intact with its full status history, presence_logs,
+and activity_logs. If the user rejoins later, `joinedAt` and `leftAt` are updated but
+`firstSeenAt` and lifetime counters are preserved.
+
+### Hard delete (opt-in)
+
+For GDPR-style purges, set `MEMBER_HARD_DELETE_ON_LEAVE=true`. The tracker will then
+delete the `users_monitoring` row and all `activity_logs` + `presence_logs` for that
+`(discordUserId, guildId)` on every leave. **Use with care** — this is irreversible.
+
+### New fields on `users_monitoring`
+
+| Field            | Type           | Set by                                 |
+| ---------------- | -------------- | -------------------------------------- |
+| `isInGuild`      | `boolean`      | join → `true`, leave → `false`         |
+| `firstSeenAt`    | `Date \| null` | First join only (`$setOnInsert`)       |
+| `joinedAt`       | `Date \| null` | Every join (`member.joinedAt`)         |
+| `leftAt`         | `Date \| null` | Leave (`now`); cleared on rejoin       |
+| `joinCount`      | `number`       | `$inc` on every join                   |
+| `leaveCount`     | `number`       | `$inc` on every leave                  |
+| `isBot`          | `boolean`      | Set from `member.user.bot`             |
+| `autoRegistered` | `boolean`      | `true` if created by auto-registration |
+
+Indexes added: `(guildId, isInGuild)` and `(guildId, joinedAt desc)` — supports
+"how many members are currently in guild X?" and "most recent joiners".
+
+### Sample log lines
+
+```
+[INFO] Member join: user=700000000000000001 guild=111111111111111111 username="alice" [auto-registered]
+[INFO] Member leave: user=700000000000000001 guild=111111111111111111 username="alice"
+[INFO] Member leave (hard-delete): user=700000000000000003 guild=111111111111111111
+```
+
+Run `node scripts/test-member-lifecycle.js` for a 49-assertion smoke test against
+the configured MongoDB.
+
 ## Bot lifecycle
 
 Boot order in `src/index.js`:

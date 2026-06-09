@@ -48,6 +48,17 @@ function loadConfig() {
       includeBots: parseBool(process.env.PRESENCE_INCLUDE_BOTS, false),
       monitoredCacheTtlMs: parseInt10(process.env.PRESENCE_MONITORED_CACHE_TTL_MS, 60_000),
     },
+    members: {
+      enabled: parseBool(process.env.MEMBER_TRACKING_ENABLED, true),
+      autoRegisterOnJoin: parseBool(process.env.AUTO_REGISTER_NEW_MEMBERS, true),
+      // When auto-registering, should monitoringEnabled default to true?
+      // Off by default — auto-register creates the record, mods opt-in to monitor.
+      enableMonitoringOnRegistration: parseBool(process.env.AUTO_MONITOR_NEW_MEMBERS, false),
+      includeBots: parseBool(process.env.MEMBER_INCLUDE_BOTS, false),
+      // If true, guildMemberRemove deletes the record + associated logs.
+      // Default false: keep audit history, just set isInGuild=false + leftAt.
+      hardDeleteOnLeave: parseBool(process.env.MEMBER_HARD_DELETE_ON_LEAVE, false),
+    },
     env: process.env.NODE_ENV || 'development',
     logLevel: process.env.LOG_LEVEL || 'info',
   });
