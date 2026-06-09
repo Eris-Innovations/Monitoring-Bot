@@ -3,6 +3,10 @@ import { mongoose } from '../index.js';
 const { Schema } = mongoose;
 
 export const ACTIVITY_TYPES = [
+  'checkin',
+  'checkout',
+  'break_start',
+  'break_end',
   'message_create',
   'message_edit',
   'message_delete',

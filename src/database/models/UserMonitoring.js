@@ -15,6 +15,17 @@ const statusCountsSchema = new Schema(
   { _id: false },
 );
 
+const workSessionSchema = new Schema(
+  {
+    startedAt: { type: Date, required: true },
+    startedStatus: { type: String, enum: PRESENCE_STATUSES, default: null },
+    breakStartedAt: { type: Date, default: null },
+    totalBreakMs: { type: Number, default: 0, min: 0 },
+    breakCount: { type: Number, default: 0, min: 0 },
+  },
+  { _id: false },
+);
+
 const userMonitoringSchema = new Schema(
   {
     discordUserId: {
@@ -62,6 +73,14 @@ const userMonitoringSchema = new Schema(
     leaveCount: { type: Number, default: 0, min: 0 },
     isBot: { type: Boolean, default: false },
     autoRegistered: { type: Boolean, default: false },
+
+    // ── Manual work sessions (checkin / break / checkout) ────────────────
+    activeWorkSession: { type: workSessionSchema, default: null },
+    lastCheckInAt: { type: Date, default: null },
+    lastCheckOutAt: { type: Date, default: null },
+    sessionCount: { type: Number, default: 0, min: 0 },
+    totalSessionMs: { type: Number, default: 0, min: 0 },
+    totalBreakMs: { type: Number, default: 0, min: 0 },
 
     // ── Idle timer (DAM-7) ───────────────────────────────────────────────
     // Optional per-user override of config.idleTimer.defaultTimeoutMs.
