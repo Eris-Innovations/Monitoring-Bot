@@ -9,6 +9,7 @@ import { runStartupValidation, StartupValidationError } from './startup/validate
 import { deployCommands } from './services/commandDeployer.js';
 import { resetPresenceTrackerSingleton } from './services/presenceTracker.js';
 import { resetReminderServiceSingleton, setReminderClient } from './services/reminderService.js';
+import { resetAlertServiceSingleton, setAlertClient } from './services/alertService.js';
 import { resetSnoozeServiceSingleton } from './services/snoozeService.js';
 
 function isFatalLoginError(error) {
@@ -55,6 +56,7 @@ function installShutdownHandlers(client) {
     try {
       resetPresenceTrackerSingleton();
       resetReminderServiceSingleton();
+      resetAlertServiceSingleton();
       resetSnoozeServiceSingleton();
     } catch (error) {
       logger.error('Error disposing presence/reminder/snooze services', error);
@@ -115,6 +117,7 @@ async function main() {
 
   const client = new Client({ intents, partials });
   setReminderClient(client);
+  setAlertClient(client);
 
   await loadCommands(client);
   await registerEvents(client);

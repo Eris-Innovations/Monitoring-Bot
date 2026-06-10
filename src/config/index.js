@@ -177,6 +177,41 @@ function loadConfig() {
       // Useful guard against bot crashes that miss the close event.
       autocloseStaleMs: Math.max(0, parseInt10(process.env.APP_SESSION_AUTOCLOSE_STALE_MS, 0)),
     },
+    appAlerts: {
+      // DAM-14: channel + DM notifications on application launch. Triggered
+      // by AppSessionTracker.openSession() AFTER a successful NEW session
+      // create — never on the dedup-refresh path, so bot restarts that
+      // re-receive presence for already-running apps stay silent.
+      //
+      // OFF by default: alerts can be spammy in busy servers, so opting in
+      // is intentional. Both global + per-user flags must agree before
+      // anything is sent. Failures are logged to activity_logs (app_alert_*)
+      // and never block session creation.
+      enabled: parseBool(process.env.APP_ALERTS_ENABLED, false),
+      // Channel-level switch (global). Even when on, individual users can
+      // opt out via notificationPreferences.appAlerts.channelEnabled.
+      channelEnabled: parseBool(process.env.APP_ALERTS_CHANNEL_ENABLED, true),
+      // The channel to post launch announcements in. Single channel for
+      // v1; multi-channel routing can layer on top later via
+      // users_monitoring.alertChannelId.
+      channelId: process.env.APP_ALERTS_CHANNEL_ID || null,
+      // Default value of notificationPreferences.appAlerts.dmEnabled when a
+      // user is first auto-registered. Existing users keep their current
+      // preference. DM alerts go to the SUBJECT user (the one launching the
+      // app) as an audit/confirmation message — opt-in.
+      dmDefault: parseBool(process.env.APP_ALERTS_DM_DEFAULT, false),
+      // Suppress repeat alerts for the same (user, app) within this window.
+      // Defends against rapid open/close cycles (e.g. app crash + auto-
+      // restart). 0 disables. In-memory only; cleared on bot restart.
+      dedupWindowMs: Math.max(0, parseInt10(process.env.APP_ALERTS_DEDUP_WINDOW_MS, 60_000)),
+      // Which activity types should fire alerts. Subset of the 5 rich-
+      // presence types. Default 'playing' only — matches DAM-12 sessions
+      // and the AC's "app launch" semantic.
+      trackTypes: parseTypeList(process.env.APP_ALERTS_TRACK_TYPES, ['playing']),
+      // Bots typically don't broadcast rich presence anyway, but keep the
+      // option for completeness. Defaults to false.
+      includeBots: parseBool(process.env.APP_ALERTS_INCLUDE_BOTS, false),
+    },
     appFilter: {
       // DAM-13: which applications get tracked. Applied AFTER the DAM-11
       // per-type filter and BEFORE persistence — so it gates activity_logs,

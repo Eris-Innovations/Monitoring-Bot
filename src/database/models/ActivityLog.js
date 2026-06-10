@@ -28,6 +28,9 @@ export const ACTIVITY_TYPES = [
   'reminder_snoozed',
   'activity_started',
   'activity_ended',
+  'app_alert_sent',
+  'app_alert_failed',
+  'app_alert_skipped',
 ];
 
 const activityLogSchema = new Schema(

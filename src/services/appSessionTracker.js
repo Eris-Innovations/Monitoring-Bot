@@ -1,6 +1,7 @@
 import { config } from '../config/index.js';
 import { logger } from '../utils/logger.js';
 import { AppActivityRecord, AppSession } from '../database/models/index.js';
+import { getAlertService } from './alertService.js';
 
 /**
  * DAM-12: per-launch session tracking + per-app aggregates.
@@ -91,12 +92,23 @@ export class AppSessionTracker {
     appSessionModel = AppSession,
     appActivityRecordModel = AppActivityRecord,
     options = config.appSessions ?? DEFAULT_OPTIONS,
+    alertService, // DAM-14: explicit null disables; undefined → lazy default
     log = logger,
   } = {}) {
     this.AppSession = appSessionModel;
     this.AppActivityRecord = appActivityRecordModel;
     this.options = { ...DEFAULT_OPTIONS, ...options };
     this.logger = log;
+
+    // DAM-14: alert delivery for new-session launches. Null disables
+    // entirely (used by tests that don't care about alerts). Undefined
+    // resolves to the singleton at FIRE-TIME, not construction-time, so
+    // the lazy client-attach in src/index.js works correctly even when
+    // ActivityTracker / AppSessionTracker are eagerly instantiated by
+    // PresenceTracker on event registration.
+    this.alertService = alertService === null ? null : (alertService ?? null);
+    this._alertServiceResolver =
+      alertService === null ? () => null : () => alertService ?? getAlertService();
   }
 
   /**
@@ -213,6 +225,36 @@ export class AppSessionTracker {
     }
 
     const session = createResult.status === 'fulfilled' ? createResult.value : null;
+
+    // DAM-14: fire-and-forget alert on TRUE new opens only. The dedup
+    // branch above returns early, so the alert is never sent on bot
+    // restarts that re-receive presence for already-running apps. We
+    // only alert when the session was actually created — a failed
+    // create suppresses the alert (no point announcing what we don't
+    // have a record of).
+    if (session) {
+      try {
+        const alertSvc = this._alertServiceResolver();
+        if (alertSvc) {
+          // Intentionally not awaited: alerts run in the background so
+          // session creation latency isn't tied to Discord API speed.
+          // The service handles its own errors and writes to activity_logs.
+          Promise.resolve(
+            alertSvc.notifyAppLaunch({
+              discordUserId,
+              guildId,
+              summary,
+              sessionId: session._id ?? null,
+              timestamp,
+            }),
+          ).catch((err) => this.logger.error('app-session: alert dispatch threw', err));
+        }
+      } catch (err) {
+        // Resolver throws should never break session opening.
+        this.logger.error('app-session: alertServiceResolver threw', err);
+      }
+    }
+
     return { action: 'opened', sessionId: session?._id ?? null };
   }
 

@@ -88,7 +88,9 @@ Monitoring-Bot/
 │   │   ├── snoozeService.js            # Reminder snooze state + react-to-snooze (DAM-10)
 │   │   ├── activityTracker.js          # Rich-presence activity detection (DAM-11)
 │   │   ├── appSessionTracker.js        # Application launch / session tracking (DAM-12)
-│   │   └── applicationFilter.js        # Allowlist / blocklist / game-only filter (DAM-13)
+│   │   ├── applicationFilter.js        # Allowlist / blocklist / game-only filter (DAM-13)
+│   │   ├── alertService.js             # App launch alerts: channel + DM delivery (DAM-14)
+│   │   └── alertTemplates.js           # Templates + buildLaunchVars for app alerts (DAM-14)
 │   ├── startup/
 │   │   └── validate.js            # Startup validation checks
 │   ├── utils/
@@ -893,6 +895,124 @@ suite — covers pure helpers (normalization, list dedup, all 4 mode
 decisions), integration through `ActivityTracker` for each mode
 (verifying both `activity_logs` and `app_sessions` get filtered
 consistently), and open/close symmetry on allowed apps.
+
+## Application launch alerts (DAM-14)
+
+Triggered when DAM-12 opens a **NEW** `app_session`. Two delivery
+surfaces, gated by independent global + per-user switches:
+
+| Surface     | Goes to                              | Default | Per-user pref                                                  |
+| ----------- | ------------------------------------ | ------- | -------------------------------------------------------------- |
+| **Channel** | the channel in `APP_ALERTS_CHANNEL_ID` | ON      | `notificationPreferences.appAlerts.channelEnabled`             |
+| **DM**      | the launcher themselves (audit)      | OFF     | `notificationPreferences.appAlerts.dmEnabled`                  |
+
+Plus a per-user `mutedApps[]` for soft-silencing specific applications
+without un-tracking them at the DAM-13 filter layer.
+
+### Critical: bot-restart safety
+
+When the bot reconnects, Discord re-sends presence for already-running
+apps. The chain reaction is:
+
+```
+PresenceUpdate (re-fired)
+  → ActivityTracker.diffActivities → "started" event (same key)
+    → AppSessionTracker.openSession
+      → dedupOpen branch HIT  →  refresh lastSeenAt, RETURN EARLY
+        → (alert path is NEVER reached)
+```
+
+So restart-driven duplicate "started" events stay silent. The alert
+ONLY fires when `openSession` reaches the create branch — a truly new
+session. This is the key invariant that makes alerts safe to enable.
+
+### Delivery cascade
+
+```
+config.appAlerts.enabled                 # master switch (OFF by default)
+  → config.appAlerts.trackTypes          # type filter ('playing' by default)
+  → in-memory dedup window               # APP_ALERTS_DEDUP_WINDOW_MS
+  → users_monitoring.isBot               # honored unless includeBots
+  → mutedApps[]                          # per-user soft mute
+  → resolveEffectivePreferences          # combines global + user prefs
+      ├── channel surface (if enabled)   # → channel.send(embed)
+      └── dm surface     (if enabled)    # → user.send(embed)
+                                         # both surfaces fire in parallel
+                                         # via Promise.allSettled
+```
+
+### Audit trail
+
+Every attempted alert produces exactly one of three rows in `activity_logs`:
+
+| Type                 | Meaning                                                                       |
+| -------------------- | ----------------------------------------------------------------------------- |
+| `app_alert_sent`     | Successfully delivered. One row per surface (channel and DM are independent). |
+| `app_alert_failed`   | Tried to send but Discord rejected (50007 DM blocked, no-channel, etc.).      |
+| `app_alert_skipped`  | Intentionally not sent (deduped, muted-app, opted-out, etc.).                 |
+
+Each row carries `metadata.surface` (`'channel'` / `'dm'`),
+`metadata.reason` (for failed/skipped), `metadata.applicationKey`,
+`metadata.sessionId`, and the resolved title/body/footer for sent rows.
+
+### Configuration knobs
+
+| Env                          | Default | Purpose                                                                   |
+| ---------------------------- | ------- | ------------------------------------------------------------------------- |
+| `APP_ALERTS_ENABLED`         | `false` | Master switch — must be on for ANY alert to fire                          |
+| `APP_ALERTS_CHANNEL_ENABLED` | `true`  | Global channel-surface switch                                             |
+| `APP_ALERTS_CHANNEL_ID`      | (none)  | The Discord channel to post launches in. Blank = channel surface disabled |
+| `APP_ALERTS_DM_DEFAULT`      | `false` | Default `dmEnabled` for newly-auto-registered users                       |
+| `APP_ALERTS_DEDUP_WINDOW_MS` | `60000` | Suppress repeats for the same (user, app) within this window              |
+| `APP_ALERTS_TRACK_TYPES`     | `playing` | Comma list of activity types eligible for alerts                        |
+| `APP_ALERTS_INCLUDE_BOTS`    | `false` | Whether bot accounts trigger alerts                                       |
+
+Plus six optional template overrides (`APP_ALERT_LAUNCH_CHANNEL_TITLE`
+/ `_BODY` / `_FOOTER` and the same trio for DM). See
+`src/services/alertTemplates.js` for the placeholder list — `{username}`,
+`{displayName}`, `{appName}`, `{applicationId}`, `{activityType}`,
+`{details}`, `{state}`, `{detailsLine}`, `{stateLine}`, `{startedAt}`,
+`{startedAtTimestamp}`, `{guildName}`, `{botName}`, `{sessionId}`.
+
+### Per-user preferences
+
+Live on `users_monitoring.notificationPreferences.appAlerts`:
+
+```js
+{
+  channelEnabled: true,   // default: receive channel announcements
+  dmEnabled:      false,  // default: NO audit DMs
+  mutedApps:      []      // ['Spotify', 'app:abc123', ...]
+}
+```
+
+The migration backfills these defaults onto any pre-existing rows.
+Future admin commands (DAM-15+) will likely expose a `/notifyme on|off`
+toggle that writes to this subdoc.
+
+### Edge cases
+
+- **Channel missing / not text-sendable** — channel surface logs an
+  `app_alert_failed` row with `reason: 'no-channel'` (or `'not-sendable'`)
+  and the DM surface continues independently.
+- **DM blocked (Discord code 50007)** — DM surface logs
+  `app_alert_failed` with `unreachable: true`, channel surface continues.
+- **Both surfaces disabled** — writes a single `app_alert_skipped` row
+  with `reason: 'opted-out'` for audit. No Discord call made.
+- **Repeated launches within `dedupWindowMs`** — writes one
+  `app_alert_skipped` per suppressed attempt with `reason: 'dedup-window'`.
+  Sliding window: the timer restarts on each suppressed hit, so a
+  flapping app stays muted for the full window from its last burst.
+- **Tracker constructed before client attached** — `getAlertService()`
+  is resolved lazily at fire time (not constructor time), so the
+  `src/index.js` boot order (construct presence tracker → construct
+  client → `setAlertClient(client)`) works without dependency cycles.
+
+Run `node scripts/test-app-alerts.js` for the 124-assertion suite —
+covers all pure helpers (template rendering, preference resolution,
+muting, dedup math), the full delivery cascade for every reason code,
+and a full integration test through `AppSessionTracker.openSession`
+that explicitly verifies the **refresh-no-alert** invariant.
 
 ## Bot lifecycle
 

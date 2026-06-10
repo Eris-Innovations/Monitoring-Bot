@@ -47,6 +47,28 @@ const currentActivitySchema = new Schema(
   { _id: false },
 );
 
+// DAM-14: per-user notification preferences for application launch alerts.
+// Lives ALONGSIDE the global config — alerts fire only when BOTH the global
+// switch and the per-user pref permit. `mutedApps` is a soft per-app silence
+// that's distinct from DAM-13's tracking filter (we still track, we just
+// don't broadcast). Entries are matched (case-insensitive) against the
+// activity's applicationId / name / applicationKey, same shape as DAM-13.
+const appAlertsPreferenceSchema = new Schema(
+  {
+    channelEnabled: { type: Boolean, default: true },
+    dmEnabled: { type: Boolean, default: false },
+    mutedApps: { type: [String], default: [] },
+  },
+  { _id: false },
+);
+
+const notificationPreferencesSchema = new Schema(
+  {
+    appAlerts: { type: appAlertsPreferenceSchema, default: () => ({}) },
+  },
+  { _id: false },
+);
+
 const workSessionSchema = new Schema(
   {
     startedAt: { type: Date, required: true },
@@ -146,6 +168,12 @@ const userMonitoringSchema = new Schema(
     lastActivityEndedAt: { type: Date, default: null },
     lastActivityType: { type: String, enum: [...RICH_ACTIVITY_TYPES, null], default: null },
     lastActivityName: { type: String, default: null, maxlength: 256 },
+
+    // ── Notification preferences (DAM-14) ────────────────────────────────
+    notificationPreferences: {
+      type: notificationPreferencesSchema,
+      default: () => ({}),
+    },
   },
   {
     timestamps: true,
@@ -162,6 +190,9 @@ userMonitoringSchema.index({ guildId: 1, joinedAt: -1 });
 userMonitoringSchema.index({ discordUserId: 1, snoozedUntil: 1 });
 userMonitoringSchema.index({ guildId: 1, lastActivityStartedAt: -1 });
 userMonitoringSchema.index({ guildId: 1, 'currentActivities.type': 1 });
+// DAM-14: cheap lookup for "which users have opted into channel/DM alerts"
+// when bulk-resolving preferences.
+userMonitoringSchema.index({ guildId: 1, 'notificationPreferences.appAlerts.channelEnabled': 1 });
 
 export const UserMonitoring =
   mongoose.models.UserMonitoring || mongoose.model('UserMonitoring', userMonitoringSchema);
