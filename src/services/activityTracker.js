@@ -3,6 +3,7 @@ import { config } from '../config/index.js';
 import { logger } from '../utils/logger.js';
 import { ActivityLog, UserMonitoring } from '../database/models/index.js';
 import { AppSessionTracker } from './appSessionTracker.js';
+import { isApplicationAllowed, loadFilterFromOptions } from './applicationFilter.js';
 
 // Discord.js exposes the activity-type enum as numeric constants:
 //   Playing(0), Streaming(1), Listening(2), Watching(3), Custom(4), Competing(5).
@@ -193,12 +194,19 @@ export class ActivityTracker {
     options = config.activity,
     appSessionTracker,
     appSessionOptions = config.appSessions,
+    appFilterOptions = config.appFilter,
     log = logger,
   } = {}) {
     this.UserMonitoring = userMonitoringModel;
     this.ActivityLog = activityLogModel;
     this.options = options;
     this.logger = log;
+
+    // DAM-13: pre-compiled application filter (mode + allowlist/blocklist
+    // as Sets). Applied AFTER the per-type filter and BEFORE persistence,
+    // so it narrows what gets written to activity_logs, users_monitoring,
+    // AND (via the session tracker) app_sessions in one pass.
+    this.appFilter = loadFilterFromOptions(appFilterOptions);
 
     // DAM-12: per-launch session lifecycle. Receives the SAME filtered
     // `started`/`ended` lists we use here, applies its own per-type filter
@@ -218,6 +226,14 @@ export class ActivityTracker {
    */
   filterByConfig(summaries) {
     return summaries.filter((s) => s && isTypeEnabled(s.type, this.options));
+  }
+
+  /**
+   * DAM-13: narrow a type-filtered list down to only apps that pass the
+   * application filter (mode + allowlist/blocklist). Returns a new list.
+   */
+  filterByApplication(summaries) {
+    return summaries.filter((s) => isApplicationAllowed(s, this.appFilter));
   }
 
   /**
@@ -242,9 +258,17 @@ export class ActivityTracker {
       maxStringLength: this.options.maxStringLength,
     });
 
-    const startedFiltered = this.filterByConfig(diff.started);
-    const endedFiltered = this.filterByConfig(diff.ended);
-    const currentFiltered = this.filterByConfig(diff.current).slice(0, this.options.maxConcurrent);
+    // Two-stage filter: type filter (DAM-11) then application filter
+    // (DAM-13). Both are applied to started, ended, AND current so the
+    // three lists stay internally consistent — a blocked app never shows
+    // up in currentActivities, never increments activityCounts, and never
+    // produces an activity_log row.
+    const startedFiltered = this.filterByApplication(this.filterByConfig(diff.started));
+    const endedFiltered = this.filterByApplication(this.filterByConfig(diff.ended));
+    const currentFiltered = this.filterByApplication(this.filterByConfig(diff.current)).slice(
+      0,
+      this.options.maxConcurrent,
+    );
 
     if (startedFiltered.length === 0 && endedFiltered.length === 0) {
       // Even if start/end is empty, the current set might have changed in

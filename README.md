@@ -87,7 +87,8 @@ Monitoring-Bot/
 │   │   ├── reminderSessionTracker.js   # Per-user reminder session state (DAM-9)
 │   │   ├── snoozeService.js            # Reminder snooze state + react-to-snooze (DAM-10)
 │   │   ├── activityTracker.js          # Rich-presence activity detection (DAM-11)
-│   │   └── appSessionTracker.js        # Application launch / session tracking (DAM-12)
+│   │   ├── appSessionTracker.js        # Application launch / session tracking (DAM-12)
+│   │   └── applicationFilter.js        # Allowlist / blocklist / game-only filter (DAM-13)
 │   ├── startup/
 │   │   └── validate.js            # Startup validation checks
 │   ├── utils/
@@ -810,6 +811,88 @@ orphan-close graceful no-op, and the full pipeline through
 > ```powershell
 > $env:DISCORD_TOKEN="placeholder"; $env:DISCORD_CLIENT_ID="000000000000000000"; $env:PRESENCE_TRACK_ALL_USERS="false"; node scripts/test-app-session-tracker.js
 > ```
+
+## Application filtering (DAM-13)
+
+Both DAM-11 (activity logs) and DAM-12 (sessions / aggregates) speak the
+same diff language — five activity types, summaries identified by
+`applicationKey` / `applicationId` / `name`. DAM-13 is the **policy
+layer** on top of that pipeline: it decides which specific apps are
+worth tracking at all, independently of which categories you've
+enabled at the type level.
+
+The filter sits in `ActivityTracker.handle()` between the type filter
+(DAM-11) and persistence. It is applied symmetrically to the `started`,
+`ended`, and `current` lists, so a filtered app never appears in
+`activity_logs`, never updates `users_monitoring.currentActivities` /
+`activityCounts`, and never opens an `app_session` — all consistently.
+
+### Modes
+
+| Mode        | Behavior                                                                                |
+| ----------- | --------------------------------------------------------------------------------------- |
+| `all`       | Monitor-all-apps. Default. Everything that survived the type filter passes through.     |
+| `game-only` | Only PLAYING activities with a non-null `applicationId` (Discord-registered games).     |
+| `allowlist` | Only apps matching `APP_FILTER_ALLOWLIST`. Empty list → **nothing passes** (by design). |
+| `blocklist` | All apps EXCEPT those in `APP_FILTER_BLOCKLIST`. Empty list ≡ `mode=all`.               |
+
+### List entries
+
+`APP_FILTER_ALLOWLIST` / `APP_FILTER_BLOCKLIST` are comma-separated.
+Each entry is matched (case-insensitive) against the activity's:
+
+- `applicationId` (Discord's stable per-app ID — recommended when you have it)
+- `name` (human-readable name from the presence payload)
+- `applicationKey` (the bot's internal key — `app:<id>` or `<type>:<name>`)
+
+So `Spotify`, `spotify`, `listening:Spotify`, and the actual Spotify
+applicationId all refer to the same thing. Pick whichever is most
+convenient for ops.
+
+### Filter ordering (full cascade)
+
+```
+PresenceUpdate
+  → config.activity.enabled        # off → no diff
+  → config.activity.trackXxx       # per-type gate
+  → config.appFilter.mode + lists  # ← DAM-13 (this filter)
+      → activity_logs              # only allowed apps logged
+      → users_monitoring           # only allowed apps in currentActivities/activityCounts
+      → config.appSessions.enabled # sessions on/off
+      → config.appSessions.trackTypes
+          → app_sessions + app_activity_records
+```
+
+If `game-only` is set, every non-PLAYING activity is dropped here even
+if its type is enabled in DAM-11. The two filters are AND'd.
+
+### Configuration knobs
+
+| Env                    | Default | Purpose                                                                         |
+| ---------------------- | ------- | ------------------------------------------------------------------------------- |
+| `APP_FILTER_MODE`      | `all`   | One of: `all`, `game-only`, `allowlist`, `blocklist`. Invalid → falls to `all`. |
+| `APP_FILTER_ALLOWLIST` | (empty) | Comma-separated applicationIds / names / keys                                   |
+| `APP_FILTER_BLOCKLIST` | (empty) | Comma-separated applicationIds / names / keys                                   |
+
+### Edge cases
+
+- **Empty allowlist with `mode=allowlist`** → nothing passes. Intentional —
+  the semantic of "allow only these specific apps" with no apps listed is
+  "allow nothing". A startup log warning is a future enhancement.
+- **Mid-flight filter changes** — if you change the mode/lists while
+  sessions are open, an in-progress app may no longer match its own
+  `ended` event, leaving a dangling open `app_session`. The future
+  `APP_SESSION_AUTOCLOSE_STALE_MS` knob (DAM-12 placeholder) is the
+  intended long-term remedy.
+- **`game-only` with `ACTIVITY_TRACK_PLAYING=false`** — produces zero
+  tracking (both filters are AND'd). Not a bug, but worth knowing if
+  you're debugging "why isn't anything tracked".
+
+Run `node scripts/test-application-filter.js` for the 66-assertion
+suite — covers pure helpers (normalization, list dedup, all 4 mode
+decisions), integration through `ActivityTracker` for each mode
+(verifying both `activity_logs` and `app_sessions` get filtered
+consistently), and open/close symmetry on allowed apps.
 
 ## Bot lifecycle
 

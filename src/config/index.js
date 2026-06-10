@@ -30,6 +30,36 @@ function parseTypeList(value, fallback) {
   return types.length > 0 ? types : fallback;
 }
 
+/**
+ * DAM-13: parses a comma-separated list of arbitrary strings (no enum
+ * constraint). Used for application allowlist/blocklist where entries
+ * can be applicationIds, names, or keys. Trims, drops empties, dedupes.
+ * Returns an empty array for missing/blank input — the caller treats
+ * empty list semantics based on `mode`.
+ */
+function parseStringList(value) {
+  if (value === undefined || value === null || value === '') return [];
+  const seen = new Set();
+  const out = [];
+  for (const raw of String(value).split(',')) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+const VALID_APP_FILTER_MODES = new Set(['all', 'game-only', 'allowlist', 'blocklist']);
+
+function parseAppFilterMode(value, fallback) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const normalized = String(value).toLowerCase().trim();
+  return VALID_APP_FILTER_MODES.has(normalized) ? normalized : fallback;
+}
+
 function loadConfig() {
   const missing = REQUIRED_VARS.filter((key) => !process.env[key]);
   if (missing.length > 0) {
@@ -146,6 +176,26 @@ function loadConfig() {
       // disables the cleanup (open sessions live until naturally closed).
       // Useful guard against bot crashes that miss the close event.
       autocloseStaleMs: Math.max(0, parseInt10(process.env.APP_SESSION_AUTOCLOSE_STALE_MS, 0)),
+    },
+    appFilter: {
+      // DAM-13: which applications get tracked. Applied AFTER the DAM-11
+      // per-type filter and BEFORE persistence — so it gates activity_logs,
+      // users_monitoring.currentActivities/activityCounts, AND app_sessions
+      // / app_activity_records (DAM-12) in one pass.
+      //
+      // Modes:
+      //   'all'        — monitor-all-apps mode: pass everything through (default)
+      //   'game-only'  — only PLAYING activities with a Discord-registered
+      //                  applicationId (i.e. real games / store apps)
+      //   'allowlist'  — only apps matching APP_FILTER_ALLOWLIST
+      //   'blocklist'  — everything except apps matching APP_FILTER_BLOCKLIST
+      //
+      // Allowlist / blocklist entries can be applicationIds, names, or
+      // applicationKeys (e.g. `app:401518684763586560`). Matching is
+      // case-insensitive.
+      mode: parseAppFilterMode(process.env.APP_FILTER_MODE, 'all'),
+      allowlist: parseStringList(process.env.APP_FILTER_ALLOWLIST),
+      blocklist: parseStringList(process.env.APP_FILTER_BLOCKLIST),
     },
     members: {
       enabled: parseBool(process.env.MEMBER_TRACKING_ENABLED, true),
