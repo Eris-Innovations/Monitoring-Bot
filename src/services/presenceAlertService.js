@@ -419,9 +419,15 @@ export class PresenceAlertService {
       }
     }
 
+    // DAM-17: webhook surface — server-level broadcast mirror, gated
+    // by the same per-user channel preference (privacy-safe default).
+    const webhookTarget = this._buildWebhookTarget();
+    const webhookEnabled = effective.channel && Boolean(webhookTarget);
+
     const adapters = [];
     if (effective.channel && resolvedChannel) adapters.push('channel');
     if (effective.dm) adapters.push('dm');
+    if (webhookEnabled) adapters.push('webhook');
 
     let channelDeliveredFlag = effective.channel
       ? channelPreDispatchOutcome === 'failed'
@@ -429,12 +435,14 @@ export class PresenceAlertService {
         : false
       : null;
     let dmDeliveredFlag = effective.dm ? false : null;
+    let webhookDeliveredFlag = webhookEnabled ? false : null;
 
     if (adapters.length === 0) {
       return {
         sent: false,
         channelDelivered: channelDeliveredFlag,
         dmDelivered: dmDeliveredFlag,
+        webhookDelivered: webhookDeliveredFlag,
         reason: 'attempted',
       };
     }
@@ -449,6 +457,7 @@ export class PresenceAlertService {
       recipient: {
         channel: resolvedChannel,
         dm: user,
+        webhook: webhookTarget,
       },
       routing: { adapters },
       correlation: {
@@ -464,12 +473,31 @@ export class PresenceAlertService {
     if (dispatchResult.surfaces.dm) {
       dmDeliveredFlag = dispatchResult.surfaces.dm.delivered;
     }
+    if (dispatchResult.surfaces.webhook) {
+      webhookDeliveredFlag = dispatchResult.surfaces.webhook.delivered;
+    }
 
     return {
       sent: dispatchResult.anySent === true,
       channelDelivered: channelDeliveredFlag,
       dmDelivered: dmDeliveredFlag,
+      webhookDelivered: webhookDeliveredFlag,
       reason: 'attempted',
+    };
+  }
+
+  /**
+   * DAM-17: build the webhook target envelope from config. Returns
+   * null when no URL is configured — the caller treats null as
+   * "skip the webhook surface".
+   */
+  _buildWebhookTarget() {
+    const url = this.options?.webhookUrl;
+    if (!url) return null;
+    return {
+      url,
+      format: this.options?.webhookFormat ?? 'discord',
+      username: this.client?.user?.username ?? 'Monitoring Bot',
     };
   }
 }

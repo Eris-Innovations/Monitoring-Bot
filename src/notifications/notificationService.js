@@ -460,6 +460,16 @@ export class NotificationService {
         if (v !== undefined) correlationExtras[k] = v;
       }
     }
+    // DAM-17: adapters may return a `metadata` sub-object on their
+    // delivery result with surface-specific fields (e.g. the webhook
+    // adapter records the sanitized endpoint host and the HTTP status).
+    // We merge it BEFORE typeMeta so type-specific fields can still
+    // override on conflict — same precedence rule as the rest of the
+    // builder.
+    const deliveryExtras =
+      deliveryResult?.metadata && typeof deliveryResult.metadata === 'object'
+        ? deliveryResult.metadata
+        : {};
     const metadata = {
       surface: adapterName,
       attempts,
@@ -469,6 +479,7 @@ export class NotificationService {
       footer: embed?.footer?.text ?? null,
       messageId: deliveryResult?.messageId ?? null,
       channelId: deliveryResult?.channelId ?? null,
+      ...deliveryExtras,
       ...correlationExtras,
       ...(classification
         ? {

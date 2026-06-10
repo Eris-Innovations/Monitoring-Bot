@@ -407,9 +407,18 @@ export class AlertService {
     }
 
     // ── Build the dispatch envelope ───────────────────────────────────────
+    // DAM-17: webhook surface is gated by the same channel decision —
+    // a user who suppressed channel announcements about themselves
+    // doesn't want their data shipped to an external receiver either.
+    // The webhook is an admin-level mirror of the in-Discord channel
+    // post, not an independent broadcast channel.
+    const webhookTarget = this._buildWebhookTarget();
+    const webhookEnabled = effective.channel && Boolean(webhookTarget);
+
     const adapters = [];
     if (effective.channel && resolvedChannel) adapters.push('channel');
     if (effective.dm) adapters.push('dm');
+    if (webhookEnabled) adapters.push('webhook');
 
     // Result flag conventions (preserved from DAM-14):
     //   null  → surface disabled by preferences (never attempted)
@@ -421,6 +430,7 @@ export class AlertService {
         : false // will be updated by dispatch result
       : null;
     let dmDeliveredFlag = effective.dm ? false : null;
+    let webhookDeliveredFlag = webhookEnabled ? false : null;
 
     if (adapters.length === 0) {
       // Every enabled surface either was disabled or pre-failed. Nothing
@@ -429,6 +439,7 @@ export class AlertService {
         sent: false,
         channelDelivered: channelDeliveredFlag,
         dmDelivered: dmDeliveredFlag,
+        webhookDelivered: webhookDeliveredFlag,
         reason: 'attempted',
       };
     }
@@ -440,6 +451,7 @@ export class AlertService {
       recipient: {
         channel: resolvedChannel,
         dm: user,
+        webhook: webhookTarget,
       },
       routing: { adapters },
       correlation: { discordUserId, guildId, sessionId },
@@ -452,12 +464,32 @@ export class AlertService {
     if (dispatchResult.surfaces.dm) {
       dmDeliveredFlag = dispatchResult.surfaces.dm.delivered;
     }
+    if (dispatchResult.surfaces.webhook) {
+      webhookDeliveredFlag = dispatchResult.surfaces.webhook.delivered;
+    }
 
     return {
       sent: dispatchResult.anySent === true,
       channelDelivered: channelDeliveredFlag,
       dmDelivered: dmDeliveredFlag,
+      webhookDelivered: webhookDeliveredFlag,
       reason: 'attempted',
+    };
+  }
+
+  /**
+   * DAM-17: build the webhook target envelope from config. Returns
+   * null when no URL is configured — the caller treats null as "skip
+   * the webhook surface". The bot's display name is forwarded as
+   * `username` so Discord webhooks render correctly out of the box.
+   */
+  _buildWebhookTarget() {
+    const url = this.options?.webhookUrl;
+    if (!url) return null;
+    return {
+      url,
+      format: this.options?.webhookFormat ?? 'discord',
+      username: this.client?.user?.username ?? 'Monitoring Bot',
     };
   }
 }

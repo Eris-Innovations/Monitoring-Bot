@@ -99,7 +99,10 @@ Monitoring-Bot/
 │   │   ├── errors.js                   # classifyError: permanent vs transient taxonomy
 │   │   ├── adapters/
 │   │   │   ├── dmAdapter.js
-│   │   │   └── channelAdapter.js
+│   │   │   ├── channelAdapter.js
+│   │   │   └── webhookAdapter.js       # DAM-17: outbound HTTP to external services
+│   │   ├── payloadFormatters/
+│   │   │   └── index.js                # DAM-17: discord/slack/generic body shapes
 │   │   ├── types/
 │   │   │   ├── appLaunch.js
 │   │   │   └── presenceStatus.js       # DAM-16
@@ -1252,12 +1255,12 @@ service for the gating decisions.
 
 Four target statuses, four template pairs (channel + DM):
 
-| Transition target | Default | Use case |
-|---|---|---|
-| `online`  (return) | **on** | "Back online" — high-signal "X just arrived" |
-| `offline` | **on** | "Now offline" — "X just left" |
-| `idle`    | off | Activity alert — "X went AFK" |
-| `dnd`     | off | Activity alert — "X switched to do-not-disturb" |
+| Transition target | Default | Use case                                        |
+| ----------------- | ------- | ----------------------------------------------- |
+| `online` (return) | **on**  | "Back online" — high-signal "X just arrived"    |
+| `offline`         | **on**  | "Now offline" — "X just left"                   |
+| `idle`            | off     | Activity alert — "X went AFK"                   |
+| `dnd`             | off     | Activity alert — "X switched to do-not-disturb" |
 
 Each variant has color-coded embeds (green / grey / amber / red) so
 observers scanning the channel can read state changes at a glance.
@@ -1292,11 +1295,11 @@ presenceAlertService.notifyStatusChange(transition)   ← fire-and-forget
 
 Stored on `users_monitoring.notificationPreferences.presenceAlerts`:
 
-| Field | Type | Default | Meaning |
-|---|---|---|---|
-| `channelEnabled` | bool | `true` | Suppress channel announcements about ME |
-| `dmEnabled` | bool | `false` | Send me a self-confirmation DM on my own status changes |
-| `mutedTransitions` | `string[]` | `[]` | Target statuses I never want alerts for (e.g. `['idle']`) |
+| Field              | Type       | Default | Meaning                                                   |
+| ------------------ | ---------- | ------- | --------------------------------------------------------- |
+| `channelEnabled`   | bool       | `true`  | Suppress channel announcements about ME                   |
+| `dmEnabled`        | bool       | `false` | Send me a self-confirmation DM on my own status changes   |
+| `mutedTransitions` | `string[]` | `[]`    | Target statuses I never want alerts for (e.g. `['idle']`) |
 
 The same shape AlertService (DAM-14) introduced — single mental model
 for per-user notification controls across all alert types.
@@ -1319,10 +1322,10 @@ PRESENCE_ALERTS_INCLUDE_BOTS=false
 
 ### Audit trail
 
-| activity_logs row | when |
-|---|---|
-| `presence_alert_sent`    | Delivery succeeded for a surface |
-| `presence_alert_failed`  | Delivery failed (50007, missing channel, transient exhausted, …) |
+| activity_logs row        | when                                                                |
+| ------------------------ | ------------------------------------------------------------------- |
+| `presence_alert_sent`    | Delivery succeeded for a surface                                    |
+| `presence_alert_failed`  | Delivery failed (50007, missing channel, transient exhausted, …)    |
 | `presence_alert_skipped` | Service-level suppression (dedup, opt-out, muted) — never attempted |
 
 All metadata fields are uniform with DAM-14 / DAM-15:
@@ -1380,6 +1383,221 @@ Covers:
 - **Integration**: full `PresenceTracker.recordTransition` →
   `presenceAlertService.notifyStatusChange` → DAM-15 dispatch → audit
   rows, plus the explicit `alertService=null` opt-out path
+
+## Webhook notifications (DAM-17)
+
+DAM-17 introduces a third delivery surface — outbound HTTP POSTs to
+external services — alongside the DM and channel adapters from DAM-15.
+It's the first integration that proves the framework's adapter
+abstraction: zero changes to any notification _type_, and both
+existing alert services (`app_launch` + `presence_status`) gained
+webhook fan-out by adding ~20 lines each.
+
+### Architecture
+
+```
+Notification dispatch
+        │
+        ▼
+┌────────────────────────────────────────────┐
+│  type.buildMessage()                       │  ← Discord-shaped { embeds: [EmbedBuilder] }
+└────────────────────────────────────────────┘
+        │
+        ▼
+┌────────────────────────────────────────────┐
+│  webhookAdapter.deliver(target, message)   │
+│   1. selectFormatter(target.format)        │  ← discord | slack | generic
+│   2. buildWebhookBody → JSON               │
+│   3. fetch(url, { POST, ...headers })      │  ← AbortController-driven timeout
+│   4. classify response                     │  ← 2xx → success, 4xx → permanent,
+│                                            │     5xx/429/network → transient (DAM-15 retries)
+│   5. return { messageId, channelId:        │
+│              sanitized, metadata: { … } }  │
+└────────────────────────────────────────────┘
+        │
+        ▼
+   DAM-15 audit row (activity_logs)
+   surface=webhook, endpoint=<sanitized>, httpStatus, format, attempts…
+```
+
+### Payload formats
+
+Three formatters ship out of the box. Each receives the same
+Discord-shaped message produced by `type.buildMessage()` and translates
+into the receiver's expected shape:
+
+| Format    | Use case                                   | Body shape                                                                                      |
+| --------- | ------------------------------------------ | ----------------------------------------------------------------------------------------------- |
+| `discord` | Mirror to another Discord server's webhook | `{ embeds: [...], username, avatar_url, content? }` — EmbedBuilder serialized via `.toJSON()`   |
+| `slack`   | Slack incoming webhook                     | `{ text, blocks: [header, section, context] }` — Discord `**bold**` rewritten to Slack `*bold*` |
+| `generic` | Zapier, n8n, custom backends               | `{ type, title, body, footer, color, timestamp, payload, source }` — schema-stable flat JSON    |
+
+Unknown formats fall back to `discord` rather than throwing — a typo in
+config doesn't silently route to the wrong shape, the failure mode is
+"sends Discord-shaped JSON to whatever the URL points at" which is
+easy to diagnose from receiver-side logs.
+
+Adding a fourth formatter is a one-file change in
+`src/notifications/payloadFormatters/index.js` plus one `case` in
+`webhookAdapter.selectFormatter`.
+
+### Privacy: URL sanitization
+
+Webhook URLs typically contain a **secret token in the path**:
+
+- Discord: `https://discord.com/api/webhooks/<id>/<token>`
+- Slack: `https://hooks.slack.com/services/T0/B0/<secret>`
+
+The adapter NEVER persists the full URL into `activity_logs`.
+`sanitizeWebhookUrl` strips the last path segment and replaces it with
+`<token>`:
+
+```
+https://discord.com/api/webhooks/123/abc-secret-token
+                  ↓ stored as
+discord.com/api/webhooks/123/<token>
+```
+
+This keeps the host + ID prefix (useful for grouping/searching across
+log rows) while ensuring secrets never leak into the audit collection.
+A regression test asserts the secret string never appears anywhere in
+`row.metadata`.
+
+### Routing decision
+
+Webhook is gated by the **same per-user channel preference** as the
+in-Discord channel announcement:
+
+```
+effective.channel === false  →  channel skipped AND webhook skipped
+effective.channel === true   →  channel attempted, webhook attempted (if URL configured)
+```
+
+Rationale: a user who opted out of channel announcements about
+themselves is making a privacy choice — sending their data to an
+external service would violate that choice. Webhooks are treated as a
+server-level mirror of the channel surface, not an independent
+broadcast.
+
+A user who wants to fully opt out of all notifications already has
+`monitoringEnabled: false`, which suppresses every surface.
+
+### Failure handling
+
+Same retry policy as every other notification surface — DAM-15's
+`deliverWithRetry` + `classifyError` handle the entire matrix:
+
+| HTTP / network outcome               | Classification               | Retried?                   |
+| ------------------------------------ | ---------------------------- | -------------------------- |
+| 2xx                                  | `success`                    | n/a                        |
+| 4xx (non-408/425/429)                | `http-<status>` (permanent)  | no                         |
+| 5xx (500/502/503/504)                | `http-<status>` (transient)  | yes                        |
+| 408 / 425                            | `http-<status>` (transient)  | yes                        |
+| 429 + `Retry-After`                  | `rate-limit` (transient)     | yes, backoff honors header |
+| `ECONNRESET` / `ECONNREFUSED` / etc. | `network:<code>` (transient) | yes                        |
+| AbortController timeout              | reshaped to `ETIMEDOUT`      | yes                        |
+
+Timeouts are reshaped at the adapter boundary: a raw `AbortError`
+isn't in `classifyError`'s network-code list, so the adapter throws a
+`code: 'ETIMEDOUT'` Error that the existing taxonomy recognizes as
+transient. Network failures from `fetch` (typically
+`TypeError: fetch failed` with `cause.code: 'ECONNRESET'`) propagate
+unchanged — `classifyError` already reads `error.cause.code`.
+
+### Audit trail
+
+Every webhook delivery produces an `activity_logs` row exactly like
+DM / channel surfaces. Fields specific to the webhook adapter:
+
+| Field                       | Value                                                                                  |
+| --------------------------- | -------------------------------------------------------------------------------------- |
+| `metadata.surface`          | `'webhook'`                                                                            |
+| `metadata.endpoint`         | Sanitized URL (e.g. `discord.com/api/webhooks/123/<token>`)                            |
+| `metadata.format`           | `discord` / `slack` / `generic`                                                        |
+| `metadata.httpStatus`       | HTTP status from the response                                                          |
+| `metadata.responseHeaders`  | Filtered (only `retry-after`, `x-request-id`, `x-discord-trace`, `x-rate-limit-reset`) |
+| `metadata.messageId`        | Discord webhook returns `{ id }` — captured when present                               |
+| `metadata.channelId`        | Same sanitized endpoint string (reuses the existing audit field)                       |
+| `metadata.attempts`         | DAM-15 retry attempts                                                                  |
+| `metadata.attemptHistory[]` | Per-attempt classification trace (DAM-15)                                              |
+
+For failures, also: `errorCode`, `httpStatus`, `networkCode`, `reason`,
+plus a body excerpt capped at 500 chars (so a chatty error page can't
+bloat the audit collection).
+
+### Configuration
+
+Global webhook adapter defaults:
+
+| Env var                  | Default                               | Meaning                                       |
+| ------------------------ | ------------------------------------- | --------------------------------------------- |
+| `WEBHOOK_TIMEOUT_MS`     | `10000`                               | Per-request HTTP timeout (clamped to >=100ms) |
+| `WEBHOOK_USER_AGENT`     | `Monitoring-Bot/1.0 (+notifications)` | `User-Agent` header                           |
+| `WEBHOOK_DEFAULT_FORMAT` | `discord`                             | Format when a target doesn't specify one      |
+
+Per-alert-type webhook URLs (set to enable the surface):
+
+| Env var                                                          | Used by                       |
+| ---------------------------------------------------------------- | ----------------------------- |
+| `APP_ALERTS_WEBHOOK_URL` + `APP_ALERTS_WEBHOOK_FORMAT`           | DAM-14 app launch alerts      |
+| `PRESENCE_ALERTS_WEBHOOK_URL` + `PRESENCE_ALERTS_WEBHOOK_FORMAT` | DAM-16 presence status alerts |
+
+Leaving the URL blank skips the webhook surface for that alert type.
+Per-target timeouts and extra headers (e.g. `Authorization: Bearer …`)
+can be set programmatically via the target envelope — see
+`_buildWebhookTarget` in `alertService.js` / `presenceAlertService.js`
+for the construction point.
+
+### Adding webhook fan-out to a new alert type
+
+The service-side change is the same shape both existing services use:
+
+```js
+const webhookTarget = this._buildWebhookTarget();        // null if not configured
+const webhookEnabled = effective.channel && Boolean(webhookTarget);
+
+const adapters = [];
+if (effective.channel && resolvedChannel) adapters.push('channel');
+if (effective.dm) adapters.push('dm');
+if (webhookEnabled) adapters.push('webhook');            // ← the only new line
+
+await notificationService.dispatch({
+  type: MY_TYPE_KEY,
+  payload: { … },
+  recipient: { channel, dm: user, webhook: webhookTarget },
+  routing: { adapters },
+  …
+});
+```
+
+No changes to the notification _type_ are needed — `buildMessage`
+produces the same Discord-shaped output and the webhook adapter
+handles format translation.
+
+### Tests
+
+`scripts/test-webhook-adapter.js` — **107 assertions** across three
+tiers:
+
+- **Pure (no IO)** — `discordMarkdownToSlackMrkdwn`, `pickPrimaryEmbed`,
+  all three formatters (Discord/Slack/generic edge cases including
+  empty embeds, truncation, custom usernames), `sanitizeWebhookUrl` for
+  Discord/Slack/invalid/host-only URLs, and `buildWebhookBody`
+  dispatching by format including unknown-format fallback.
+- **Adapter unit (mocked fetch)** — `canDeliver` matrix, successful
+  delivery returns sanitized endpoint and captures useful response
+  headers, extra headers + username forwarded into the POST, 4xx
+  throws with body capped, 5xx throws with status, 429 throws with
+  headers (so DAM-15 sees `Retry-After`), AbortController timeout
+  reshaped to `ETIMEDOUT`, raw network errors propagate, invalid
+  target rejected pre-fetch, low timeoutMs clamped.
+- **Framework integration (Mongo + mocked fetch)** — dispatch through
+  the real `NotificationService` writes audit rows with the sanitized
+  endpoint and proves the secret token never lands in `metadata`. 5xx
+  triggers framework-level retry and writes a single failed row with
+  `attempts=2`; 4xx fails immediately without retrying. A combined
+  DM + webhook fan-out produces two separate audit rows with distinct
+  surfaces.
 
 ## Bot lifecycle
 

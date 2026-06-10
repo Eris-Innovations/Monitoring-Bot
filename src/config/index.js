@@ -76,6 +76,18 @@ const VALID_APP_FILTER_MODES = new Set(['all', 'game-only', 'allowlist', 'blockl
  * mutedTransitions parsing. Returns an array of validated lowercased
  * statuses, or `fallback` when input is empty / all-invalid.
  */
+/**
+ * DAM-17: validate a webhook payload-format env var. Unknown values
+ * fall back to `fallback` so a typo in env doesn't silently route
+ * to the wrong shape — the fallback is always 'discord' in callers.
+ */
+const VALID_WEBHOOK_FORMATS = new Set(['discord', 'slack', 'generic']);
+function parseWebhookFormat(value, fallback) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const v = String(value).trim().toLowerCase();
+  return VALID_WEBHOOK_FORMATS.has(v) ? v : fallback;
+}
+
 const VALID_STATUSES = new Set(['online', 'idle', 'dnd', 'offline']);
 function parseStatusList(value, fallback) {
   if (value === undefined || value === null || value === '') return fallback;
@@ -172,6 +184,24 @@ function loadConfig() {
         // Symmetric jitter as a fraction of the computed delay. 0.2 =
         // ±20%. Spreads retries when many clients hit the same 429.
         jitterPct: clampJitterPct(process.env.NOTIFICATION_RETRY_JITTER_PCT, 0.2),
+      },
+      // DAM-17: defaults for the webhook adapter. Per-call targets can
+      // override `timeoutMs` / `format` individually, but these are
+      // the values picked up when a notification routes to 'webhook'
+      // without specifying them.
+      webhook: {
+        // Hard cap on a single webhook POST. AbortController-driven —
+        // a hung receiver doesn't pin the dispatch worker forever.
+        // Minimum clamped to 100ms to avoid pathological configs.
+        timeoutMs: Math.max(100, parseInt10(process.env.WEBHOOK_TIMEOUT_MS, 10_000)),
+        // Sent as `User-Agent` on every webhook request. Useful for
+        // log-grepping on the receiver side. Operators can swap in
+        // their own identifier without touching code.
+        userAgent: process.env.WEBHOOK_USER_AGENT || 'Monitoring-Bot/1.0 (+notifications)',
+        // Default payload shape when a target doesn't specify one.
+        // Discord webhooks are by far the most common in this stack,
+        // hence the default. Other valid values: 'slack', 'generic'.
+        defaultFormat: parseWebhookFormat(process.env.WEBHOOK_DEFAULT_FORMAT, 'discord'),
       },
     },
     snooze: {
@@ -272,6 +302,14 @@ function loadConfig() {
       // Bots typically don't broadcast rich presence anyway, but keep the
       // option for completeness. Defaults to false.
       includeBots: parseBool(process.env.APP_ALERTS_INCLUDE_BOTS, false),
+      // DAM-17: optional outbound webhook mirror for app launch alerts.
+      // When set, the channel surface ALSO POSTs the same notification
+      // to this URL (Discord webhook, Slack incoming, custom receiver).
+      // Per-user channel opt-outs suppress the webhook too — webhooks
+      // are a server-level broadcast, gated by the same privacy
+      // decision as the in-Discord channel announcement.
+      webhookUrl: process.env.APP_ALERTS_WEBHOOK_URL || null,
+      webhookFormat: parseWebhookFormat(process.env.APP_ALERTS_WEBHOOK_FORMAT, 'discord'),
     },
     presenceAlerts: {
       // DAM-16: channel + DM notifications on PRESENCE STATUS transitions
@@ -315,6 +353,12 @@ function loadConfig() {
       // Whether to alert on bot status changes. Almost never useful —
       // bots are usually permanently online — so default off.
       includeBots: parseBool(process.env.PRESENCE_ALERTS_INCLUDE_BOTS, false),
+      // DAM-17: outbound webhook mirror — same semantics as appAlerts.
+      // Set the URL to enable; format defaults to 'discord' so the
+      // most common case (mirroring presence alerts into another
+      // Discord server's webhook) needs zero extra configuration.
+      webhookUrl: process.env.PRESENCE_ALERTS_WEBHOOK_URL || null,
+      webhookFormat: parseWebhookFormat(process.env.PRESENCE_ALERTS_WEBHOOK_FORMAT, 'discord'),
     },
     appFilter: {
       // DAM-13: which applications get tracked. Applied AFTER the DAM-11
