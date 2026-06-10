@@ -86,7 +86,8 @@ Monitoring-Bot/
 │   │   ├── reminderTemplates.js        # Templates + placeholder rendering
 │   │   ├── reminderSessionTracker.js   # Per-user reminder session state (DAM-9)
 │   │   ├── snoozeService.js            # Reminder snooze state + react-to-snooze (DAM-10)
-│   │   └── activityTracker.js          # Rich-presence activity detection (DAM-11)
+│   │   ├── activityTracker.js          # Rich-presence activity detection (DAM-11)
+│   │   └── appSessionTracker.js        # Application launch / session tracking (DAM-12)
 │   ├── startup/
 │   │   └── validate.js            # Startup validation checks
 │   ├── utils/
@@ -696,6 +697,119 @@ ignored, per-type disable, bot include/exclude, tracker disabled), and the
 crucial PresenceTracker integration — including the regression that an
 **activity-only change with no status change** is properly propagated to
 `activity_logs`.
+
+## Application launch tracking (DAM-12)
+
+Builds directly on DAM-11. Where the activity tracker emits **discrete** start
+and end events, DAM-12 maintains a **joined session** for each launch — one
+document per (user × application launch) — plus per-user-per-app aggregates.
+This is what powers "how many hours has user X spent in Spotify this month"
+or "top 10 most-played apps in this guild" queries.
+
+### Collections
+
+**`app_sessions`** — one row per launch:
+
+| Field                   | Type                  | Notes                                                                         |
+| ----------------------- | --------------------- | ----------------------------------------------------------------------------- |
+| `applicationKey`        | string                | Stable identity: `app:<applicationId>` preferred, `<type>:<name>` fallback    |
+| `applicationName`       | string                | Last known display name                                                       |
+| `activityType`          | enum (5 rich types)   | `playing` / `streaming` / `listening` / `watching` / `competing`              |
+| `startedAt`             | Date                  | Discord's `activity.timestamps.start` if available, else when we first saw it |
+| `endedAt`               | Date \| null          | `null` while in progress                                                      |
+| `durationMs`            | number \| null        | Computed at close from the session's `startedAt` (not the close summary)      |
+| `firstSeenAt`           | Date                  | When we (the bot) first observed the activity                                 |
+| `lastSeenAt`            | Date                  | Last presence update where it was still present                               |
+| `details`/`state`/`url` | string \| null        | Snapshot of last-known rich fields                                            |
+| `startedBySource`       | `presence_update`/... | Provenance — only `presence_update` is wired today                            |
+| `endedReason`           | `closed`/... \| null  | Distinguishes a clean close from inferred / guild-left closes                 |
+
+**`app_activity_records`** — per-(user, guild, application) rollup:
+
+| Field                  | Type   | Notes                                                            |
+| ---------------------- | ------ | ---------------------------------------------------------------- |
+| `sessionCount`         | number | `$inc 1` on every clean open (dedup-refreshed opens DO NOT bump) |
+| `totalDurationMs`      | number | `$inc durationMs` on every close                                 |
+| `longestSessionMs`     | number | `$max durationMs` — only ever grows                              |
+| `isCurrentlyActive`    | bool   | Flipped on open/close. Indexed for "who's playing X right now"   |
+| `firstSeenAt`          | Date   | When we first observed this user-app pair (set once)             |
+| `lastSessionStartedAt` | Date   | Updated on every open                                            |
+| `lastSessionEndedAt`   | Date   | Updated on every close                                           |
+
+Unique key `(discordUserId, guildId, applicationKey)`. Average session
+duration is computable as `totalDurationMs / sessionCount` on read.
+
+### Lifecycle
+
+For each `started` summary from the DAM-11 diff:
+
+1. If `appSessions.dedupOpen=true` (default), try to refresh the
+   `lastSeenAt` on an existing open session for the same `(user, app)`.
+   This is the **restart guard**: when the bot reconnects, Discord
+   re-sends presence and would otherwise emit a duplicate "started".
+2. If no open session exists, create one and increment `sessionCount`.
+
+For each `ended` summary:
+
+1. Find the most recent open session for `(user, app)`.
+2. If found: stamp `endedAt`, compute `durationMs = endedAt - session.startedAt`,
+   set `endedReason: 'closed'`. Update the aggregate with `$inc.totalDurationMs`
+   and `$max.longestSessionMs`.
+3. If no open session: log + skip. This happens cleanly when we missed
+   the open (bot was offline / type was previously disabled).
+
+### Filter ordering
+
+Sessions are downstream of activity tracking, so the filter cascade is:
+
+1. `config.activity.enabled` — kills everything (no diff at all)
+2. `config.activity.trackXxx` — drops a type before it reaches sessions
+3. `config.appSessions.enabled` — kills sessions but activity logs still flow
+4. `config.appSessions.trackTypes` — opt-in per type. Default `['playing']`.
+
+If you want session tracking for, say, Spotify, set both
+`ACTIVITY_TRACK_LISTENING=true` (already default) AND
+`APP_SESSION_TRACK_TYPES=playing,listening`.
+
+### Configuration knobs
+
+| Env                              | Default   | Purpose                                                      |
+| -------------------------------- | --------- | ------------------------------------------------------------ |
+| `APP_SESSION_TRACKING_ENABLED`   | `true`    | Master switch                                                |
+| `APP_SESSION_TRACK_TYPES`        | `playing` | Comma list: `playing,streaming,listening,watching,competing` |
+| `APP_SESSION_DEDUP_OPEN`         | `true`    | Refresh existing open session on duplicate `started` event   |
+| `APP_SESSION_AUTOCLOSE_STALE_MS` | `0`       | Planned: auto-close sessions older than this (0 = disabled)  |
+
+### Failure modes
+
+- **Open without close**: bot crashes after open. The session stays open
+  in `app_sessions` until the user's next presence shows the activity
+  is gone (then it closes naturally). For pathological cases, the
+  `autocloseStaleMs` env knob is reserved for a future cleanup job.
+- **Close without open**: orphan close events are logged at debug and
+  drop cleanly. No dangling rows.
+- **Schema validation failures**: all collections use `validationLevel:
+moderate, validationAction: warn` — bad payloads log warnings but
+  don't block writes (gives us forward-compat headroom).
+
+Run `node scripts/test-app-session-tracker.js` for an 82-assertion suite
+covering the pure helpers, the open/close lifecycle (sessionCount,
+durationMs, longestSessionMs, totalDurationMs, isCurrentlyActive),
+multi-session and concurrent-app scenarios, the restart-dedup invariant,
+type-filter behavior (default playing-only + opt-in for other types),
+orphan-close graceful no-op, and the full pipeline through
+`PresenceTracker.handle()` → `ActivityTracker` → `AppSessionTracker`.
+
+> **Tests + .env**: the test scripts validate `DISCORD_TOKEN` /
+> `DISCORD_CLIENT_ID` via the shared config loader even though they never
+> call Discord. If your `.env` is missing those (or has
+> `PRESENCE_TRACK_ALL_USERS=true`, which broadens the monitored filter and
+> can change "unmonitored user returns null" expectations), prefix the test
+> invocation with inline overrides:
+>
+> ```powershell
+> $env:DISCORD_TOKEN="placeholder"; $env:DISCORD_CLIENT_ID="000000000000000000"; $env:PRESENCE_TRACK_ALL_USERS="false"; node scripts/test-app-session-tracker.js
+> ```
 
 ## Bot lifecycle
 

@@ -12,6 +12,24 @@ function parseInt10(value, fallback) {
   return Number.isFinite(n) ? n : fallback;
 }
 
+const VALID_ACTIVITY_TYPES = new Set([
+  'playing',
+  'streaming',
+  'listening',
+  'watching',
+  'competing',
+]);
+
+function parseTypeList(value, fallback) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const types = String(value)
+    .toLowerCase()
+    .split(',')
+    .map((t) => t.trim())
+    .filter((t) => VALID_ACTIVITY_TYPES.has(t));
+  return types.length > 0 ? types : fallback;
+}
+
 function loadConfig() {
   const missing = REQUIRED_VARS.filter((key) => !process.env[key]);
   if (missing.length > 0) {
@@ -108,6 +126,26 @@ function loadConfig() {
       // have 1-3 concurrent activities; cap defends against pathological
       // payloads.
       maxConcurrent: Math.max(1, parseInt10(process.env.ACTIVITY_MAX_CONCURRENT, 10)),
+    },
+    appSessions: {
+      // DAM-12: per-launch session tracking + per-app aggregates. Builds on
+      // the DAM-11 activity diff — a type disabled at the activity level
+      // can't have a session opened for it (no event reaches this tracker).
+      enabled: parseBool(process.env.APP_SESSION_TRACKING_ENABLED, true),
+      // Comma-separated list of activity types to track sessions for.
+      // 'playing' only by default — matches the AC's "app launch / close"
+      // semantic. Add 'streaming', 'listening', 'watching', 'competing' to
+      // opt in to those types.
+      trackTypes: parseTypeList(process.env.APP_SESSION_TRACK_TYPES, ['playing']),
+      // When true (default), a `started` event for an app that already has
+      // an open session for the same user refreshes `lastSeenAt` instead of
+      // creating a duplicate. Critical for bot-restart resilience: Discord
+      // re-sends presence on connect and would otherwise inflate sessionCount.
+      dedupOpen: parseBool(process.env.APP_SESSION_DEDUP_OPEN, true),
+      // Auto-close sessions older than this on the next presence update. 0
+      // disables the cleanup (open sessions live until naturally closed).
+      // Useful guard against bot crashes that miss the close event.
+      autocloseStaleMs: Math.max(0, parseInt10(process.env.APP_SESSION_AUTOCLOSE_STALE_MS, 0)),
     },
     members: {
       enabled: parseBool(process.env.MEMBER_TRACKING_ENABLED, true),

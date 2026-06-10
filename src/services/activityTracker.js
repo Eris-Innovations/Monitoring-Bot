@@ -2,6 +2,7 @@ import { ActivityType } from 'discord.js';
 import { config } from '../config/index.js';
 import { logger } from '../utils/logger.js';
 import { ActivityLog, UserMonitoring } from '../database/models/index.js';
+import { AppSessionTracker } from './appSessionTracker.js';
 
 // Discord.js exposes the activity-type enum as numeric constants:
 //   Playing(0), Streaming(1), Listening(2), Watching(3), Custom(4), Competing(5).
@@ -190,12 +191,24 @@ export class ActivityTracker {
     userMonitoringModel = UserMonitoring,
     activityLogModel = ActivityLog,
     options = config.activity,
+    appSessionTracker,
+    appSessionOptions = config.appSessions,
     log = logger,
   } = {}) {
     this.UserMonitoring = userMonitoringModel;
     this.ActivityLog = activityLogModel;
     this.options = options;
     this.logger = log;
+
+    // DAM-12: per-launch session lifecycle. Receives the SAME filtered
+    // `started`/`ended` lists we use here, applies its own per-type filter
+    // (`appSessions.trackTypes`), and persists to `app_sessions` +
+    // `app_activity_records`. Optional — pass `appSessionTracker: null`
+    // to disable purely at the wiring level (e.g. in tests).
+    this.appSessions =
+      appSessionTracker === null
+        ? null
+        : (appSessionTracker ?? new AppSessionTracker({ options: appSessionOptions, log }));
   }
 
   /**
@@ -262,6 +275,22 @@ export class ActivityTracker {
     }
     if (updateOps) {
       writes.push(this.UserMonitoring.updateOne({ discordUserId, guildId }, updateOps));
+    }
+
+    // DAM-12: hand the same filtered diff to the session tracker. Its own
+    // type-filter (defaults to 'playing' only) decides what becomes a
+    // session. We bundle it into the same allSettled batch so a session
+    // write failure can't poison the activity log writes.
+    if (this.appSessions) {
+      writes.push(
+        this.appSessions.handleDiff({
+          discordUserId,
+          guildId,
+          started: startedFiltered,
+          ended: endedFiltered,
+          timestamp,
+        }),
+      );
     }
 
     const results = await Promise.allSettled(writes);
