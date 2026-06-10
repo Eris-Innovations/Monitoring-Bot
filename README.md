@@ -91,6 +91,16 @@ Monitoring-Bot/
 │   │   ├── applicationFilter.js        # Allowlist / blocklist / game-only filter (DAM-13)
 │   │   ├── alertService.js             # App launch alerts: channel + DM delivery (DAM-14)
 │   │   └── alertTemplates.js           # Templates + buildLaunchVars for app alerts (DAM-14)
+│   ├── notifications/                  # DAM-15: unified notification framework
+│   │   ├── notificationService.js      # Orchestrator: type + adapter registries, dispatch
+│   │   ├── retry.js                    # deliverWithRetry: exp-backoff + jitter + Retry-After
+│   │   ├── errors.js                   # classifyError: permanent vs transient taxonomy
+│   │   ├── adapters/
+│   │   │   ├── dmAdapter.js
+│   │   │   └── channelAdapter.js
+│   │   ├── types/
+│   │   │   └── appLaunch.js
+│   │   └── index.js                    # Singleton + default registrations
 │   ├── startup/
 │   │   └── validate.js            # Startup validation checks
 │   ├── utils/
@@ -901,10 +911,10 @@ consistently), and open/close symmetry on allowed apps.
 Triggered when DAM-12 opens a **NEW** `app_session`. Two delivery
 surfaces, gated by independent global + per-user switches:
 
-| Surface     | Goes to                              | Default | Per-user pref                                                  |
-| ----------- | ------------------------------------ | ------- | -------------------------------------------------------------- |
-| **Channel** | the channel in `APP_ALERTS_CHANNEL_ID` | ON      | `notificationPreferences.appAlerts.channelEnabled`             |
-| **DM**      | the launcher themselves (audit)      | OFF     | `notificationPreferences.appAlerts.dmEnabled`                  |
+| Surface     | Goes to                                | Default | Per-user pref                                      |
+| ----------- | -------------------------------------- | ------- | -------------------------------------------------- |
+| **Channel** | the channel in `APP_ALERTS_CHANNEL_ID` | ON      | `notificationPreferences.appAlerts.channelEnabled` |
+| **DM**      | the launcher themselves (audit)        | OFF     | `notificationPreferences.appAlerts.dmEnabled`      |
 
 Plus a per-user `mutedApps[]` for soft-silencing specific applications
 without un-tracking them at the DAM-13 filter layer.
@@ -945,11 +955,11 @@ config.appAlerts.enabled                 # master switch (OFF by default)
 
 Every attempted alert produces exactly one of three rows in `activity_logs`:
 
-| Type                 | Meaning                                                                       |
-| -------------------- | ----------------------------------------------------------------------------- |
-| `app_alert_sent`     | Successfully delivered. One row per surface (channel and DM are independent). |
-| `app_alert_failed`   | Tried to send but Discord rejected (50007 DM blocked, no-channel, etc.).      |
-| `app_alert_skipped`  | Intentionally not sent (deduped, muted-app, opted-out, etc.).                 |
+| Type                | Meaning                                                                       |
+| ------------------- | ----------------------------------------------------------------------------- |
+| `app_alert_sent`    | Successfully delivered. One row per surface (channel and DM are independent). |
+| `app_alert_failed`  | Tried to send but Discord rejected (50007 DM blocked, no-channel, etc.).      |
+| `app_alert_skipped` | Intentionally not sent (deduped, muted-app, opted-out, etc.).                 |
 
 Each row carries `metadata.surface` (`'channel'` / `'dm'`),
 `metadata.reason` (for failed/skipped), `metadata.applicationKey`,
@@ -957,15 +967,15 @@ Each row carries `metadata.surface` (`'channel'` / `'dm'`),
 
 ### Configuration knobs
 
-| Env                          | Default | Purpose                                                                   |
-| ---------------------------- | ------- | ------------------------------------------------------------------------- |
-| `APP_ALERTS_ENABLED`         | `false` | Master switch — must be on for ANY alert to fire                          |
-| `APP_ALERTS_CHANNEL_ENABLED` | `true`  | Global channel-surface switch                                             |
-| `APP_ALERTS_CHANNEL_ID`      | (none)  | The Discord channel to post launches in. Blank = channel surface disabled |
-| `APP_ALERTS_DM_DEFAULT`      | `false` | Default `dmEnabled` for newly-auto-registered users                       |
-| `APP_ALERTS_DEDUP_WINDOW_MS` | `60000` | Suppress repeats for the same (user, app) within this window              |
-| `APP_ALERTS_TRACK_TYPES`     | `playing` | Comma list of activity types eligible for alerts                        |
-| `APP_ALERTS_INCLUDE_BOTS`    | `false` | Whether bot accounts trigger alerts                                       |
+| Env                          | Default   | Purpose                                                                   |
+| ---------------------------- | --------- | ------------------------------------------------------------------------- |
+| `APP_ALERTS_ENABLED`         | `false`   | Master switch — must be on for ANY alert to fire                          |
+| `APP_ALERTS_CHANNEL_ENABLED` | `true`    | Global channel-surface switch                                             |
+| `APP_ALERTS_CHANNEL_ID`      | (none)    | The Discord channel to post launches in. Blank = channel surface disabled |
+| `APP_ALERTS_DM_DEFAULT`      | `false`   | Default `dmEnabled` for newly-auto-registered users                       |
+| `APP_ALERTS_DEDUP_WINDOW_MS` | `60000`   | Suppress repeats for the same (user, app) within this window              |
+| `APP_ALERTS_TRACK_TYPES`     | `playing` | Comma list of activity types eligible for alerts                          |
+| `APP_ALERTS_INCLUDE_BOTS`    | `false`   | Whether bot accounts trigger alerts                                       |
 
 Plus six optional template overrides (`APP_ALERT_LAUNCH_CHANNEL_TITLE`
 / `_BODY` / `_FOOTER` and the same trio for DM). See
@@ -1013,6 +1023,214 @@ covers all pure helpers (template rendering, preference resolution,
 muting, dedup math), the full delivery cascade for every reason code,
 and a full integration test through `AppSessionTracker.openSession`
 that explicitly verifies the **refresh-no-alert** invariant.
+
+## Notification framework (DAM-15)
+
+DAM-14 brought channel + DM app alerts, and DAM-8/9/10 sent idle reminder
+DMs. Both had their own private copies of the same machinery: error
+classification, audit-log shape, "is this user unreachable" tests,
+DM-send wrappers. DAM-15 consolidates that into a single framework
+under `src/notifications/`.
+
+### Architecture
+
+```
+                                  ┌───────────────────────────────┐
+   alertService.notifyAppLaunch ──►                               │
+                                  │      NotificationService      │  reminderService.sendIdleReminder
+                                  │                               │   (uses deliverWithRetry directly,
+                                  │  ┌──── type registry ───┐     │    not full dispatch — its snooze
+                                  │  │  app_launch          │     │    gates and session counters need
+                                  │  │  (future: idle_      │     │    to stay in reminderService)
+                                  │  │   reminder, member_  │     │
+                                  │  │   join, …)           │     │
+                                  │  └──────────────────────┘     │
+                                  │                               │
+                                  │  ┌── adapter registry ──┐     │
+                                  │  │  dm   → user.send()  │     │
+                                  │  │  channel → ch.send() │     │
+                                  │  │  (future: webhook,   │     │
+                                  │  │   email, push, …)    │     │
+                                  │  └──────────────────────┘     │
+                                  │           │                   │
+                                  │           ▼                   │
+                                  │   deliverWithRetry            │
+                                  │    (classifyError +           │
+                                  │     exp-backoff + jitter)     │
+                                  │           │                   │
+                                  │           ▼                   │
+                                  │   activity_logs audit         │
+                                  └───────────────────────────────┘
+```
+
+### Responsibilities
+
+| Layer | Owns | Does NOT own |
+|---|---|---|
+| Calling service (`alertService`, future types) | gating decisions (master switch, dedup, prefs, opt-outs, `*_skipped` audit rows) | sending, classifying errors, retry |
+| `NotificationService.dispatch` | adapter selection, parallel send, audit row writing for attempted deliveries | preferences, dedup, channel resolution |
+| Adapter (`dm`, `channel`) | calling Discord (`send()`), surface-shape validation (`canDeliver`) | retry decisions, audit |
+| `deliverWithRetry` + `classifyError` | exponential backoff with jitter, Retry-After honoring, single retry policy | Discord-specific knowledge (lives in the adapter) |
+| `activity_logs` | audit trail — sent/failed/skipped rows with full metadata | runtime decisions (read-only after the fact) |
+
+### Retry policy
+
+Every dispatch is wrapped in `deliverWithRetry`. Retry behaviour is
+purely a function of `classifyError(err).category`:
+
+| Discord / HTTP / Network signal | category | retryable | reason slug |
+|---|---|---|---|
+| Code 50007 (DM closed) | permanent | no | `dm-blocked` |
+| Code 20026 (cannot DM bot) | permanent | no | `cannot-dm-bot` |
+| Code 10003 (unknown channel) | permanent | no | `unknown-channel` |
+| Code 10013 (unknown user) | permanent | no | `unknown-user` |
+| Code 50001 / 50013 (missing access / perms) | permanent | no | `missing-access` / `missing-permissions` |
+| Code 50035 (invalid form body) | permanent | no | `invalid-form-body` |
+| HTTP 4xx (other than 408/425/429) | permanent | no | `http-4xx` |
+| **HTTP 429 (rate limit)** | transient | **yes** | `rate-limit` (honors `Retry-After`) |
+| HTTP 500 / 502 / 503 / 504 / 408 / 425 | transient | yes | `http-{status}` |
+| ECONNRESET / ETIMEDOUT / ENOTFOUND / EAI_AGAIN / EPIPE / UND_ERR_* | transient | yes | `network:{code}` |
+| Anything unrecognized | unknown | no | `unclassified` |
+
+Backoff:
+
+- attempt 2 → `baseDelay` ms
+- attempt 3 → `baseDelay * 2` ms (capped at `maxDelay`)
+- attempt 4 → `baseDelay * 4` ms (capped at `maxDelay`)
+- attempt N → `baseDelay * 2^(N-2)` (capped at `maxDelay`)
+- Every delay gets ±`jitterPct` symmetric jitter to spread retries
+- `Retry-After: <s>` header or `{retry_after: <s>}` body wins over the
+  computed delay (and is clamped to `maxDelay`)
+
+Configuration:
+
+```env
+NOTIFICATION_RETRY_MAX_ATTEMPTS=3        # total attempts incl. first
+NOTIFICATION_RETRY_BASE_DELAY_MS=500
+NOTIFICATION_RETRY_MAX_DELAY_MS=10000
+NOTIFICATION_RETRY_JITTER_PCT=0.2        # ±20%
+```
+
+### Audit trail
+
+Each attempted delivery writes one row to `activity_logs` with the
+type's configured `auditTypes.sent` / `auditTypes.failed`:
+
+| metadata field | written when | value |
+|---|---|---|
+| `surface` | always | `'dm'` / `'channel'` / future adapter name |
+| `attempts` | always | how many delivery attempts were made (1..maxAttempts) |
+| `retried` | always | `attempts > 1` |
+| `title` / `body` / `footer` | always | extracted from the EmbedBuilder for grep-ability |
+| `messageId` / `channelId` | on success | Discord message + channel ids |
+| `errorCode` / `httpStatus` / `networkCode` | on failure | from classifyError |
+| `reason` | on failure | classification reason slug (see table above) |
+| `unreachable` | on failure | true iff the user is permanently unreachable |
+| `attemptHistory` | always | `[{attempt, ok, reason, delayBeforeMs}, …]` for forensics |
+| `sessionId` / other correlation fields | always | propagated from `dispatch({ correlation })` |
+| type-specific extras | always | from `type.buildAuditMetadata(payload)` |
+
+Service-level decisions (dedup-window suppression, muted apps, opt-out)
+still write their own `*_skipped` rows from the calling service —
+those are decisions, not attempted deliveries.
+
+### Adding a new notification type
+
+1. Create `src/notifications/types/<key>.js` exporting an object:
+   ```js
+   export const memberJoinType = Object.freeze({
+     key: 'member_join',
+     defaultAdapters: ['channel'],
+     auditTypes: { sent: 'member_join_alert_sent', failed: 'member_join_alert_failed' },
+     buildMessage(payload, adapterName /*, ctx */) {
+       const embed = new EmbedBuilder()
+         .setTitle(`Welcome ${payload.username}!`)
+         .setDescription(`…`);
+       return { embeds: [embed] };
+     },
+     buildAuditMetadata(payload /*, adapterName, ctx */) {
+       return { newMemberId: payload.userId };
+     },
+   });
+   ```
+2. Register it in `src/notifications/index.js`:
+   ```js
+   service.registerType(memberJoinType);
+   ```
+3. Add the audit types to `ACTIVITY_TYPES` in `ActivityLog.js` + a
+   migration to extend the collection validator (mirroring DAM-14's
+   `20260610000011-add-app-alerts.cjs`).
+4. From the calling site (e.g. `events/guildMemberAdd.js`), call:
+   ```js
+   await getNotificationService().dispatch({
+     type: 'member_join',
+     payload: { username, userId },
+     recipient: { channel: welcomeChannel },
+     correlation: { discordUserId: member.id, guildId: member.guild.id },
+     timestamp: new Date(),
+   });
+   ```
+
+No retry logic, no error handling, no audit-row writing in your new
+type — the framework handles all of that.
+
+### Adding a new delivery adapter
+
+1. Create `src/notifications/adapters/<name>Adapter.js`:
+   ```js
+   export const webhookAdapter = Object.freeze({
+     name: 'webhook',
+     category: 'public',
+     canDeliver(target) { /* … */ },
+     async deliver(target, message) { /* throws on failure */ },
+     describe(target) { return `webhook:${target?.id}`; },
+   });
+   ```
+2. Register it in `src/notifications/index.js`:
+   ```js
+   service.registerAdapter(webhookAdapter);
+   ```
+3. Existing types automatically get the new surface available — they
+   just have to list it in `defaultAdapters` or callers pass it via
+   `routing.adapters`. Retry policy applies for free.
+
+### Why reminderService isn't fully migrated
+
+`reminderService.sendIdleReminder` does a lot of work that's specific
+to idle reminders — snooze gating, session-counter increments, per-DM
+react-emoji wiring. None of that belongs in a generic dispatcher.
+DAM-15 instead extracts only the *delivery* part (the `user.send()`
+call) into `deliverWithRetry`, which immediately buys reminders the
+same transient-error retries that alerts get, with zero impact on the
+reminder-specific logic above it. A future story could re-shape
+reminders into a registered type with a `buildMessage` hook, but only
+once the snooze/reaction lifecycle has a natural place to live.
+
+### Tests
+
+```
+node scripts/test-notification-service.js   # 201 assertions
+```
+
+Covers:
+
+- `classifyError` for every permanent / transient / network code we
+  recognize (and "unknown" defaults)
+- `computeBackoffMs` — exponential growth, ceiling, jitter band,
+  retry-after-wins, negative-clamp
+- `deliverWithRetry` — first-try success, recovered-on-retry, exhausted,
+  permanent-fails-immediately, `onAttempt` callback, retry-after honoring
+- `dmAdapter` / `channelAdapter` — `canDeliver` true/false matrix,
+  successful delivery, error propagation
+- `NotificationService` registry — register/replace types, reject bad
+  shapes, unknown type throws
+- Full dispatch integration — happy path both surfaces, routing override,
+  no-target skip, permanent fail isolates from healthy surface, transient
+  retry, exhausted after maxAttempts, unregistered-adapter skip, broken
+  `buildMessage` audits correctly
+
+Plus all 10 pre-DAM-15 test suites still pass without modification
+(867 total assertions across all suites).
 
 ## Bot lifecycle
 

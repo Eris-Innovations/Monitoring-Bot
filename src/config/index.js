@@ -52,6 +52,22 @@ function parseStringList(value) {
   return out;
 }
 
+/**
+ * DAM-15: parse a jitter fraction. Coerces to a finite number in
+ * [0, 1] — values outside the range are clamped, non-numbers fall
+ * back to `fallback`. Jitter > 1 is meaningless (would produce
+ * negative delays after the math) so the clamp is a hard correctness
+ * gate, not a UX nicety.
+ */
+function clampJitterPct(value, fallback) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  if (n < 0) return 0;
+  if (n > 1) return 1;
+  return n;
+}
+
 const VALID_APP_FILTER_MODES = new Set(['all', 'game-only', 'allowlist', 'blocklist']);
 
 function parseAppFilterMode(value, fallback) {
@@ -112,6 +128,34 @@ function loadConfig() {
       // DM always has a chance to fire. The session counter resets when the user
       // transitions out of idle.
       maxPerSession: Math.max(1, parseInt10(process.env.REMINDER_MAX_PER_SESSION, 3)),
+    },
+    notifications: {
+      // DAM-15: shared retry policy for the notification framework
+      // (src/notifications). Applies to every delivery attempt routed
+      // through `notificationService.dispatch()` — currently DAM-14
+      // app launch alerts, future: any new notification type added to
+      // the registry. The reminder DM path (DAM-8/9/10) also opts into
+      // this policy via the `deliverWithRetry` helper.
+      //
+      // Retry is taken ONLY for classifyError() results with
+      // category='transient' (429, 5xx, network errors). Permanent
+      // errors (50007 DM blocked, 10003 unknown channel, etc.) fail
+      // on the first attempt — no point hammering Discord.
+      retry: {
+        // 1 = no retries, just classify + fail. Cap is intentionally
+        // small: when Discord is genuinely down, more retries don't
+        // help and just delay error surfacing.
+        maxAttempts: Math.max(1, parseInt10(process.env.NOTIFICATION_RETRY_MAX_ATTEMPTS, 3)),
+        // Initial sleep before retry #2. Doubles per attempt.
+        baseDelayMs: Math.max(0, parseInt10(process.env.NOTIFICATION_RETRY_BASE_DELAY_MS, 500)),
+        // Ceiling on the exponential backoff. Effectively the longest
+        // pause before any retry (even for a 30s Retry-After hint,
+        // which we honor but clamp here).
+        maxDelayMs: Math.max(0, parseInt10(process.env.NOTIFICATION_RETRY_MAX_DELAY_MS, 10_000)),
+        // Symmetric jitter as a fraction of the computed delay. 0.2 =
+        // ±20%. Spreads retries when many clients hit the same 429.
+        jitterPct: clampJitterPct(process.env.NOTIFICATION_RETRY_JITTER_PCT, 0.2),
+      },
     },
     snooze: {
       enabled: parseBool(process.env.SNOOZE_ENABLED, true),

@@ -10,21 +10,26 @@ import {
   renderTemplate,
 } from './reminderTemplates.js';
 import { getSnoozeService } from './snoozeService.js';
+import {
+  classifyError as classifyNotificationError,
+  deliverWithRetry,
+  isUnreachableUserError,
+} from '../notifications/index.js';
 
-// Discord API error codes we want to recognize as "user-side, do not retry".
-// https://discord.com/developers/docs/topics/opcodes-and-status-codes#json
-const UNREACHABLE_USER_CODES = new Set([
-  50007, // Cannot send messages to this user
-  10013, // Unknown user
-  10003, // Unknown channel
-  20026, // Cannot DM a bot
-]);
-
+/**
+ * DAM-15: kept for back-compat with the DAM-8 test suite which still
+ * imports this directly. New code should use `classifyError` from
+ * `src/notifications/errors.js` instead — it returns a richer object
+ * with category, reason, and `retryAfterMs` fields, all of which
+ * reminderService now propagates into activity_logs metadata.
+ */
 export function classifyDmError(error) {
-  const code = error?.code ?? error?.rawError?.code ?? null;
-  const status = error?.status ?? error?.httpStatus ?? null;
-  const unreachable = code !== null && code !== undefined && UNREACHABLE_USER_CODES.has(code);
-  return { code, status, unreachable };
+  const c = classifyNotificationError(error);
+  return {
+    code: c.code,
+    status: c.status,
+    unreachable: isUnreachableUserError(c),
+  };
 }
 
 export class ReminderService {
@@ -242,8 +247,22 @@ export class ReminderService {
       return { delivered: false, reason: 'dry-run', vars };
     }
 
-    try {
-      const message = await user.send({ embeds: [embed] });
+    // DAM-15: route the actual DM send through `deliverWithRetry` so
+    // transient errors (429 rate-limit, 5xx, network blips) get
+    // automatic exponential backoff. Permanent errors (50007 DM closed,
+    // 10013 unknown user, etc.) still fail on the first attempt.
+    // Reminder-specific concerns (snooze reactions, audit shape) stay
+    // here — the retry helper is purely a delivery wrapper.
+    const retryResult = await deliverWithRetry({
+      deliver: () => user.send({ embeds: [embed] }),
+      options: config?.notifications?.retry,
+      log: this.logger,
+    });
+
+    if (retryResult.delivered) {
+      const message = retryResult.result;
+      const attempts = retryResult.attempts;
+      const retried = attempts > 1;
 
       // DAM-10: add a clickable snooze emoji to the DM. Failures here are
       // non-fatal — the DM itself went out, so the user can still snooze via
@@ -276,6 +295,8 @@ export class ReminderService {
           reminderCount,
           maxReminders,
           snoozeEmoji: reactionAdded ? this.snoozeOptions?.emoji : null,
+          attempts,
+          retried,
           vars: { idleDurationMs: vars.idleDurationMs, timeoutMs: vars.timeoutMs },
         },
         timestamp: firedAt,
@@ -284,41 +305,62 @@ export class ReminderService {
         `DM reminder sent: user=${discordUserId} guild=${guildId} ` +
           `[${reminderCount}/${maxReminders}] ` +
           `(idle ${vars.idleDuration}, threshold ${vars.timeoutDuration})` +
+          `${retried ? ` [retried after ${attempts - 1} transient failure(s)]` : ''}` +
           `${reactionAdded ? ` [snooze: ${this.snoozeOptions.emoji}]` : ''}.`,
       );
-      return { delivered: true, messageId: message.id, vars };
-    } catch (error) {
-      const { code, status, unreachable } = classifyDmError(error);
-      await this.writeActivityLog({
-        activityType: 'dm_reminder_failed',
-        discordUserId,
-        guildId,
-        content: `DM failed: ${error?.message ?? 'unknown error'}`.slice(0, 4000),
-        metadata: {
-          template: 'idleReminder',
-          errorCode: code,
-          httpStatus: status,
-          unreachable,
-          reminderCount,
-          maxReminders,
-          vars: { idleDurationMs: vars.idleDurationMs, timeoutMs: vars.timeoutMs },
-        },
-        timestamp: firedAt,
-      });
-      if (unreachable) {
-        this.logger.warn(
-          `DM reminder skipped (user unreachable, code=${code}): ` +
-            `user=${discordUserId} guild=${guildId} [${reminderCount}/${maxReminders}]`,
-        );
-      } else {
-        this.logger.error(
-          `DM reminder failed (code=${code}, status=${status}): ` +
-            `user=${discordUserId} guild=${guildId} [${reminderCount}/${maxReminders}]`,
-          error,
-        );
-      }
-      return { delivered: false, reason: 'send-failed', errorCode: code, vars };
+      return { delivered: true, messageId: message.id, vars, attempts, retried };
     }
+
+    // Delivery failed after retries (if any). Preserve the legacy
+    // metadata shape for the DAM-8 audit tests, but enrich it with the
+    // new framework classification fields.
+    const error = retryResult.error;
+    const classification = retryResult.classification ?? classifyNotificationError(error);
+    const unreachable = isUnreachableUserError(classification);
+    const code = classification.code;
+    const status = classification.status;
+    const attempts = retryResult.attempts;
+
+    await this.writeActivityLog({
+      activityType: 'dm_reminder_failed',
+      discordUserId,
+      guildId,
+      content: `DM failed: ${error?.message ?? 'unknown error'}`.slice(0, 4000),
+      metadata: {
+        template: 'idleReminder',
+        errorCode: code,
+        httpStatus: status,
+        unreachable,
+        reason: classification.reason,
+        category: classification.category,
+        attempts,
+        retried: attempts > 1,
+        reminderCount,
+        maxReminders,
+        vars: { idleDurationMs: vars.idleDurationMs, timeoutMs: vars.timeoutMs },
+      },
+      timestamp: firedAt,
+    });
+    if (unreachable) {
+      this.logger.warn(
+        `DM reminder skipped (user unreachable, code=${code}): ` +
+          `user=${discordUserId} guild=${guildId} [${reminderCount}/${maxReminders}]`,
+      );
+    } else {
+      this.logger.error(
+        `DM reminder failed (code=${code}, status=${status}, attempts=${attempts}): ` +
+          `user=${discordUserId} guild=${guildId} [${reminderCount}/${maxReminders}]`,
+        error,
+      );
+    }
+    return {
+      delivered: false,
+      reason: 'send-failed',
+      errorCode: code,
+      attempts,
+      retried: attempts > 1,
+      vars,
+    };
   }
 }
 

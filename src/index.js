@@ -10,6 +10,7 @@ import { deployCommands } from './services/commandDeployer.js';
 import { resetPresenceTrackerSingleton } from './services/presenceTracker.js';
 import { resetReminderServiceSingleton, setReminderClient } from './services/reminderService.js';
 import { resetAlertServiceSingleton, setAlertClient } from './services/alertService.js';
+import { resetNotificationServiceSingleton } from './notifications/index.js';
 import { resetSnoozeServiceSingleton } from './services/snoozeService.js';
 
 function isFatalLoginError(error) {
@@ -57,6 +58,7 @@ function installShutdownHandlers(client) {
       resetPresenceTrackerSingleton();
       resetReminderServiceSingleton();
       resetAlertServiceSingleton();
+      resetNotificationServiceSingleton();
       resetSnoozeServiceSingleton();
     } catch (error) {
       logger.error('Error disposing presence/reminder/snooze services', error);

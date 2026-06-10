@@ -1,45 +1,46 @@
-import { EmbedBuilder } from 'discord.js';
 import { config } from '../config/index.js';
 import { logger } from '../utils/logger.js';
 import { ActivityLog, UserMonitoring } from '../database/models/index.js';
-import { TEMPLATE_KEYS, buildLaunchVars, getTemplate, renderTemplate } from './alertTemplates.js';
+import { buildLaunchVars } from './alertTemplates.js';
+import {
+  classifyError,
+  getNotificationService,
+  isUnreachableUserError,
+} from '../notifications/index.js';
+import { APP_LAUNCH_TYPE_KEY } from '../notifications/types/appLaunch.js';
 
 /**
- * DAM-14: application launch / lifecycle alerts.
+ * DAM-14 + DAM-15: application launch alerts.
  *
- * Triggered by AppSessionTracker.openSession() on a SUCCESSFUL new-session
- * create (not on the dedup-refresh branch). Two delivery surfaces:
+ * DAM-14 introduced the channel + DM alert surfaces. DAM-15 split the
+ * service in two:
  *
- *   - **Channel**  : public announcement in `config.appAlerts.channelId`.
- *                    Suppressed per-user via
- *                    notificationPreferences.appAlerts.channelEnabled.
- *   - **DM**       : opt-in audit DM to the launcher themselves.
- *                    Off by default; enabled via
- *                    notificationPreferences.appAlerts.dmEnabled.
+ *   - AlertService (THIS FILE) — owns the *decision* layer:
+ *       master switch, type filter, dedup window, user preferences,
+ *       muted-app list, opt-out audit. Writes `app_alert_skipped`
+ *       rows for everything it intentionally suppresses.
  *
- * Failures never throw out — every surface is wrapped in try/catch and
- * the outcome is persisted to activity_logs (`app_alert_sent` /
- * `app_alert_failed` / `app_alert_skipped`). The two surfaces run in
- * parallel via `Promise.allSettled` so one failing channel never blocks
- * the other DM (and vice versa).
+ *   - NotificationService (src/notifications/) — owns the *delivery*
+ *       layer: rendering through the registered `app_launch` type,
+ *       per-adapter send + retry-with-backoff, audit rows for the
+ *       actual delivery attempts (`app_alert_sent` / `app_alert_failed`).
+ *
+ * Net effect: AlertService.notifyAppLaunch's public shape is unchanged
+ * (so the AppSessionTracker integration and all callers keep working),
+ * but transient-error retries, structured error classification, and
+ * extensibility to other notification types are now free.
  */
 
-// Discord API codes we recognize as "user-side, do not retry" — mirrors
-// reminderService.UNREACHABLE_USER_CODES.
-const UNREACHABLE_USER_CODES = new Set([
-  50007, // Cannot send messages to this user
-  10013, // Unknown user
-  10003, // Unknown channel
-  20026, // Cannot DM a bot
-  50001, // Missing access
-  50013, // Missing permissions
-]);
-
+// Back-compat: kept ONLY so existing callers (and the DAM-14 test
+// suite) can keep importing `classifyDeliveryError`. New code should
+// reach for `classifyError` from src/notifications/ instead.
 export function classifyDeliveryError(error) {
-  const code = error?.code ?? error?.rawError?.code ?? null;
-  const status = error?.status ?? error?.httpStatus ?? null;
-  const unreachable = code !== null && code !== undefined && UNREACHABLE_USER_CODES.has(code);
-  return { code, status, unreachable };
+  const c = classifyError(error);
+  return {
+    code: c.code,
+    status: c.status,
+    unreachable: isUnreachableUserError(c),
+  };
 }
 
 /**
@@ -74,9 +75,7 @@ export function isAppMuted(summary, mutedApps) {
 
 /**
  * Pure: combine global config + per-user preferences into the effective
- * { channel, dm, mutedApps } shape used for delivery decisions. A `null`
- * userPrefs (no monitoring row / no subdoc) means we apply DEFAULTS:
- * channel ON, DM follows global `dmDefault`, no mutes.
+ * { channel, dm, mutedApps } shape used for delivery decisions.
  */
 export function resolveEffectivePreferences({ globalOptions, userPrefs }) {
   const channelEnabledGlobal = globalOptions?.enabled && globalOptions?.channelEnabled !== false;
@@ -98,6 +97,7 @@ export class AlertService {
     client,
     activityLogModel = ActivityLog,
     userMonitoringModel = UserMonitoring,
+    notificationService = null, // null → resolve via singleton at fire-time
     options = config.appAlerts,
     log = logger,
   } = {}) {
@@ -106,12 +106,12 @@ export class AlertService {
     this.UserMonitoring = userMonitoringModel;
     this.options = options;
     this.logger = log;
+    this._notificationServiceOverride = notificationService;
 
-    // In-memory dedup: key -> expiresAt (ms epoch). Survives only while
-    // the process is up. Restart-resilience for DAM-12's dedupOpen path
-    // handles the cross-restart case (no new session ⇒ no alert).
+    // In-memory dedup: key -> expiresAt (ms epoch). Per-instance state
+    // (not framework state), survives only while the process is up.
     this._recentAlerts = new Map();
-    this._maxDedupEntries = 10_000; // hard cap to bound memory
+    this._maxDedupEntries = 10_000;
   }
 
   setClient(client) {
@@ -122,11 +122,12 @@ export class AlertService {
     return Boolean(this.client);
   }
 
-  /**
-   * Returns true iff we've seen this (user, app, event) within the
-   * configured dedup window. Side-effect: refreshes the entry's expiry
-   * on a hit (sliding window), records a new entry on a miss.
-   */
+  /** Resolve the notification framework lazily (after potential client attach). */
+  _resolveNotificationService() {
+    return this._notificationServiceOverride ?? getNotificationService();
+  }
+
+  /** Sliding-window dedup: see DAM-14 README for the rationale. */
   _checkAndUpdateDedup(key, now) {
     const windowMs = this.options?.dedupWindowMs ?? 0;
     if (!windowMs || windowMs <= 0) return false;
@@ -134,14 +135,9 @@ export class AlertService {
     const nowMs = now instanceof Date ? now.getTime() : Date.now();
     const expiresAt = this._recentAlerts.get(key);
     if (expiresAt && expiresAt > nowMs) {
-      // Sliding window: refresh expiry so rapid-fire repeats stay
-      // suppressed for the full window from the LAST attempt.
       this._recentAlerts.set(key, nowMs + windowMs);
       return true;
     }
-    // Cheap eviction: when the map gets too large, dump expired entries
-    // before adding the new one. Worst case is O(n), but only on the
-    // overflow path so amortized cost is low.
     if (this._recentAlerts.size >= this._maxDedupEntries) {
       for (const [k, exp] of this._recentAlerts.entries()) {
         if (exp <= nowMs) this._recentAlerts.delete(k);
@@ -152,16 +148,10 @@ export class AlertService {
     return false;
   }
 
-  /** Test hook — clears the dedup cache. */
   resetDedup() {
     this._recentAlerts.clear();
   }
 
-  /**
-   * Resolve a user's monitoring record (preferences live on it). Returns
-   * the lean doc or null. Errors are swallowed and logged — alerts must
-   * never be the reason a session open fails.
-   */
   async getUserPreferences({ discordUserId, guildId }) {
     try {
       const doc = await this.UserMonitoring.findOne({ discordUserId, guildId })
@@ -210,32 +200,13 @@ export class AlertService {
     }
   }
 
-  buildChannelMessage(vars) {
-    const tpl = getTemplate(TEMPLATE_KEYS.APP_LAUNCH_CHANNEL);
-    const title = renderTemplate(tpl.title, vars);
-    const body = renderTemplate(tpl.body, vars);
-    const footer = renderTemplate(tpl.footer, vars);
-    const embed = new EmbedBuilder()
-      .setTitle(title)
-      .setDescription(body)
-      .setTimestamp(new Date())
-      .setFooter({ text: footer });
-    return { embed, title, body, footer };
-  }
-
-  buildDmMessage(vars) {
-    const tpl = getTemplate(TEMPLATE_KEYS.APP_LAUNCH_DM);
-    const title = renderTemplate(tpl.title, vars);
-    const body = renderTemplate(tpl.body, vars);
-    const footer = renderTemplate(tpl.footer, vars);
-    const embed = new EmbedBuilder()
-      .setTitle(title)
-      .setDescription(body)
-      .setTimestamp(new Date())
-      .setFooter({ text: footer });
-    return { embed, title, body, footer };
-  }
-
+  /**
+   * Skipped/failed-pre-dispatch audit writer. The notification framework
+   * writes its OWN rows for delivery attempts; this method only handles
+   * rows that AlertService itself produces (skipped, resolve-failed,
+   * no-channel before-dispatch). Keeping the writer here means the
+   * activity_log shape stays identical to the DAM-14 baseline.
+   */
   async writeActivityLog({ activityType, discordUserId, guildId, content, metadata, timestamp }) {
     try {
       await this.ActivityLog.create({
@@ -256,9 +227,18 @@ export class AlertService {
   /**
    * Main entry point. Called fire-and-forget from
    * AppSessionTracker.openSession() on a TRUE new-session create.
+   * Never throws.
    *
-   * Returns a small result object for tests; production callers ignore
-   * the return value. Never throws.
+   * Return shape (back-compat with pre-DAM-15 callers):
+   *
+   *   {
+   *     sent:             boolean,            // at least one surface delivered
+   *     channelDelivered: true | false | null, // null = surface disabled by prefs
+   *     dmDelivered:      true | false | null,
+   *     reason:           'attempted' | 'disabled' | 'type-disabled' | 'deduped'
+   *                     | 'opted-out' | 'muted' | 'bot-target' | 'resolve-failed'
+   *                     | 'invalid-input' | 'no-client',
+   *   }
    */
   async notifyAppLaunch({
     discordUserId,
@@ -275,9 +255,6 @@ export class AlertService {
       return { sent: false, reason: 'type-disabled' };
     }
     if (!this.client) {
-      // We're being called before client attachment (very early boot or
-      // tests). Skip silently — no audit row because nothing was even
-      // attempted at the Discord layer.
       this.logger.debug?.(
         `alertService.notifyAppLaunch called before client attached ` +
           `(user=${discordUserId} app=${summary.key})`,
@@ -285,9 +262,7 @@ export class AlertService {
       return { sent: false, reason: 'no-client' };
     }
 
-    // Dedup window: suppress repeats within the configured ms. The key
-    // includes the activity type so a user could (legitimately) trigger
-    // both a `playing` and a `listening` alert for the same app id.
+    // ── Dedup window ──────────────────────────────────────────────────────
     const dedupKey = `${guildId}:${discordUserId}:${summary.key}:launch`;
     if (this._checkAndUpdateDedup(dedupKey, timestamp)) {
       await this.writeActivityLog({
@@ -308,11 +283,11 @@ export class AlertService {
       return { sent: false, reason: 'deduped' };
     }
 
+    // ── Preference resolution ─────────────────────────────────────────────
     const userDoc = await this.getUserPreferences({ discordUserId, guildId });
     if (userDoc?.isBot && !this.options.includeBots) {
       return { sent: false, reason: 'bot-target' };
     }
-
     const effective = resolveEffectivePreferences({
       globalOptions: this.options,
       userPrefs: userDoc?.notificationPreferences?.appAlerts ?? null,
@@ -336,8 +311,6 @@ export class AlertService {
     }
 
     if (!effective.channel && !effective.dm) {
-      // Both surfaces opted out — write an audit row so admins can see
-      // the alert was intentionally suppressed.
       await this.writeActivityLog({
         activityType: 'app_alert_skipped',
         discordUserId,
@@ -356,6 +329,7 @@ export class AlertService {
       return { sent: false, reason: 'opted-out' };
     }
 
+    // ── Resolve Discord targets ───────────────────────────────────────────
     const targets = await this.resolveTargets({ discordUserId, guildId });
     if (!targets) {
       await this.writeActivityLog({
@@ -374,12 +348,11 @@ export class AlertService {
     }
     const { user, member, guild } = targets;
 
-    // Honor includeBots at the Discord-resolved-user level too, in case
-    // the monitoring record's `isBot` was stale.
     if (user.bot && !this.options.includeBots) {
       return { sent: false, reason: 'bot-target' };
     }
 
+    // ── Build template vars (single render context shared across surfaces)
     const vars = buildLaunchVars({
       summary,
       user,
@@ -389,190 +362,103 @@ export class AlertService {
       session: { id: sessionId, startedAt: summary.startedAt ?? timestamp },
     });
 
-    // Fire both surfaces in parallel. Each is independently logged so an
-    // ops viewer can see exactly which surface succeeded/failed.
-    const work = [];
+    // ── Resolve channel target (only when channel surface is enabled) ────
+    // We write our OWN no-channel audit row here rather than relying on
+    // the framework's silent skip, because that's the failure mode the
+    // DAM-14 tests assert ('app_alert_failed' with reason='no-channel').
+    let resolvedChannel = null;
+    let channelPreDispatchOutcome = null; // 'failed' | null
     if (effective.channel) {
-      work.push(this._sendChannel({ vars, summary, discordUserId, guildId, sessionId, timestamp }));
+      resolvedChannel = await this.resolveAlertChannel();
+      if (!resolvedChannel) {
+        await this.writeActivityLog({
+          activityType: 'app_alert_failed',
+          discordUserId,
+          guildId,
+          content: 'Channel alert skipped — channel not configured / not found',
+          metadata: {
+            surface: 'channel',
+            reason: 'no-channel',
+            configuredChannelId: this.options?.channelId ?? null,
+            applicationKey: summary.key,
+            sessionId,
+          },
+          timestamp,
+        });
+        channelPreDispatchOutcome = 'failed';
+      } else if (typeof resolvedChannel.send !== 'function') {
+        await this.writeActivityLog({
+          activityType: 'app_alert_failed',
+          discordUserId,
+          guildId,
+          content: `Channel ${resolvedChannel.id} is not text-sendable`,
+          metadata: {
+            surface: 'channel',
+            reason: 'channel-not-sendable',
+            channelId: resolvedChannel.id,
+            applicationKey: summary.key,
+            sessionId,
+          },
+          timestamp,
+        });
+        channelPreDispatchOutcome = 'failed';
+        resolvedChannel = null;
+      }
     }
-    if (effective.dm) {
-      work.push(
-        this._sendDm({ vars, summary, user, discordUserId, guildId, sessionId, timestamp }),
-      );
+
+    // ── Build the dispatch envelope ───────────────────────────────────────
+    const adapters = [];
+    if (effective.channel && resolvedChannel) adapters.push('channel');
+    if (effective.dm) adapters.push('dm');
+
+    // Result flag conventions (preserved from DAM-14):
+    //   null  → surface disabled by preferences (never attempted)
+    //   false → surface attempted but failed (or pre-dispatch fail)
+    //   true  → surface delivered
+    let channelDeliveredFlag = effective.channel
+      ? channelPreDispatchOutcome === 'failed'
+        ? false
+        : false // will be updated by dispatch result
+      : null;
+    let dmDeliveredFlag = effective.dm ? false : null;
+
+    if (adapters.length === 0) {
+      // Every enabled surface either was disabled or pre-failed. Nothing
+      // for the framework to do, but return shape stays consistent.
+      return {
+        sent: false,
+        channelDelivered: channelDeliveredFlag,
+        dmDelivered: dmDeliveredFlag,
+        reason: 'attempted',
+      };
     }
-    const results = await Promise.allSettled(work);
-    const failures = results.filter((r) => r.status === 'rejected');
-    for (const f of failures) {
-      this.logger.error('alertService: surface failed', f.reason);
+
+    const notificationService = this._resolveNotificationService();
+    const dispatchResult = await notificationService.dispatch({
+      type: APP_LAUNCH_TYPE_KEY,
+      payload: { summary, vars, sessionId },
+      recipient: {
+        channel: resolvedChannel,
+        dm: user,
+      },
+      routing: { adapters },
+      correlation: { discordUserId, guildId, sessionId },
+      timestamp,
+    });
+
+    if (dispatchResult.surfaces.channel) {
+      channelDeliveredFlag = dispatchResult.surfaces.channel.delivered;
+    }
+    if (dispatchResult.surfaces.dm) {
+      dmDeliveredFlag = dispatchResult.surfaces.dm.delivered;
     }
 
     return {
-      sent: results.some((r) => r.status === 'fulfilled' && r.value?.delivered),
-      channelDelivered: effective.channel
-        ? (results.find((r) => r.value?.surface === 'channel')?.value?.delivered ?? false)
-        : null,
-      dmDelivered: effective.dm
-        ? (results.find((r) => r.value?.surface === 'dm')?.value?.delivered ?? false)
-        : null,
+      sent: dispatchResult.anySent === true,
+      channelDelivered: channelDeliveredFlag,
+      dmDelivered: dmDeliveredFlag,
       reason: 'attempted',
     };
-  }
-
-  async _sendChannel({ vars, summary, discordUserId, guildId, sessionId, timestamp }) {
-    const channel = await this.resolveAlertChannel();
-    if (!channel) {
-      await this.writeActivityLog({
-        activityType: 'app_alert_failed',
-        discordUserId,
-        guildId,
-        content: 'Channel alert skipped — channel not configured / not found',
-        metadata: {
-          surface: 'channel',
-          reason: 'no-channel',
-          configuredChannelId: this.options?.channelId ?? null,
-          applicationKey: summary.key,
-          sessionId,
-        },
-        timestamp,
-      });
-      return { surface: 'channel', delivered: false, reason: 'no-channel' };
-    }
-    if (typeof channel.send !== 'function') {
-      // Could happen if the resolved channel is a voice or category etc.
-      await this.writeActivityLog({
-        activityType: 'app_alert_failed',
-        discordUserId,
-        guildId,
-        content: `Channel ${channel.id} is not text-sendable`,
-        metadata: {
-          surface: 'channel',
-          reason: 'channel-not-sendable',
-          channelId: channel.id,
-          applicationKey: summary.key,
-          sessionId,
-        },
-        timestamp,
-      });
-      return { surface: 'channel', delivered: false, reason: 'not-sendable' };
-    }
-
-    const { embed, title, body, footer } = this.buildChannelMessage(vars);
-    try {
-      const message = await channel.send({ embeds: [embed] });
-      await this.writeActivityLog({
-        activityType: 'app_alert_sent',
-        discordUserId,
-        guildId,
-        content: title,
-        metadata: {
-          surface: 'channel',
-          title,
-          body,
-          footer,
-          channelId: channel.id,
-          messageId: message?.id ?? null,
-          applicationKey: summary.key,
-          applicationId: summary.applicationId ?? null,
-          applicationName: summary.name ?? null,
-          activityType: summary.type,
-          sessionId,
-        },
-        timestamp,
-      });
-      this.logger.info(
-        `App alert (channel): user=${discordUserId} guild=${guildId} ` +
-          `app="${summary.name ?? summary.key}" channel=${channel.id}`,
-      );
-      return { surface: 'channel', delivered: true, messageId: message?.id ?? null };
-    } catch (error) {
-      const { code, status, unreachable } = classifyDeliveryError(error);
-      await this.writeActivityLog({
-        activityType: 'app_alert_failed',
-        discordUserId,
-        guildId,
-        content: `Channel alert failed: ${error?.message ?? 'unknown error'}`.slice(0, 4000),
-        metadata: {
-          surface: 'channel',
-          reason: 'send-failed',
-          errorCode: code,
-          httpStatus: status,
-          unreachable,
-          channelId: channel.id,
-          applicationKey: summary.key,
-          sessionId,
-        },
-        timestamp,
-      });
-      this.logger.error(
-        `App alert (channel) failed: user=${discordUserId} guild=${guildId} ` +
-          `code=${code} status=${status}`,
-        error,
-      );
-      return { surface: 'channel', delivered: false, reason: 'send-failed', errorCode: code };
-    }
-  }
-
-  async _sendDm({ vars, summary, user, discordUserId, guildId, sessionId, timestamp }) {
-    const { embed, title, body, footer } = this.buildDmMessage(vars);
-    try {
-      const message = await user.send({ embeds: [embed] });
-      await this.writeActivityLog({
-        activityType: 'app_alert_sent',
-        discordUserId,
-        guildId,
-        content: title,
-        metadata: {
-          surface: 'dm',
-          title,
-          body,
-          footer,
-          messageId: message?.id ?? null,
-          channelId: message?.channelId ?? message?.channel?.id ?? null,
-          applicationKey: summary.key,
-          applicationId: summary.applicationId ?? null,
-          applicationName: summary.name ?? null,
-          activityType: summary.type,
-          sessionId,
-        },
-        timestamp,
-      });
-      this.logger.info(
-        `App alert (DM): user=${discordUserId} guild=${guildId} ` +
-          `app="${summary.name ?? summary.key}"`,
-      );
-      return { surface: 'dm', delivered: true, messageId: message?.id ?? null };
-    } catch (error) {
-      const { code, status, unreachable } = classifyDeliveryError(error);
-      await this.writeActivityLog({
-        activityType: 'app_alert_failed',
-        discordUserId,
-        guildId,
-        content: `DM alert failed: ${error?.message ?? 'unknown error'}`.slice(0, 4000),
-        metadata: {
-          surface: 'dm',
-          reason: 'send-failed',
-          errorCode: code,
-          httpStatus: status,
-          unreachable,
-          applicationKey: summary.key,
-          sessionId,
-        },
-        timestamp,
-      });
-      if (unreachable) {
-        this.logger.warn(
-          `App alert (DM) skipped (unreachable, code=${code}): ` +
-            `user=${discordUserId} guild=${guildId}`,
-        );
-      } else {
-        this.logger.error(
-          `App alert (DM) failed: user=${discordUserId} guild=${guildId} ` +
-            `code=${code} status=${status}`,
-          error,
-        );
-      }
-      return { surface: 'dm', delivered: false, reason: 'send-failed', errorCode: code };
-    }
   }
 }
 
