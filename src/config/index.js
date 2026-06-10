@@ -391,6 +391,25 @@ function loadConfig() {
       // Default false: keep audit history, just set isInGuild=false + leftAt.
       hardDeleteOnLeave: parseBool(process.env.MEMBER_HARD_DELETE_ON_LEAVE, false),
     },
+    // DAM-21: permission policy for admin/user command suites.
+    permissions: {
+      // Role IDs granted admin command access without needing Discord's
+      // Administrator permission. Useful for delegating to moderator
+      // roles in production. Empty = Administrator-only (plus guild
+      // owner if `allowOwner` is on at the command level).
+      adminRoleIds: parseStringList(process.env.PERMISSIONS_ADMIN_ROLE_IDS, []),
+      // When true (default), the guild owner ALWAYS passes admin
+      // checks regardless of Administrator flag / role allowlist.
+      // Turn off only if your guild owner is a service account that
+      // should not be doing live bot administration.
+      allowOwnerBypass: parseBool(process.env.PERMISSIONS_OWNER_BYPASS, true),
+      // When a permission failure happens, render the embed
+      // ephemerally (only the invoker sees it). Set to false to make
+      // permission errors visible to the channel — useful in audit-
+      // heavy servers where admins want public "you can't do that"
+      // visibility, but the default is ephemeral for friendlier UX.
+      ephemeralErrors: parseBool(process.env.PERMISSIONS_EPHEMERAL_ERRORS, true),
+    },
     env: process.env.NODE_ENV || 'development',
     logLevel: process.env.LOG_LEVEL || 'info',
   });

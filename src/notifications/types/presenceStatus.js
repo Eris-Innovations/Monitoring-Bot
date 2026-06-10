@@ -30,8 +30,9 @@ import {
 
 export const PRESENCE_STATUS_TYPE_KEY = 'presence_status';
 
-function renderEmbed(templateKey, vars, color) {
-  const tpl = getTemplate(templateKey);
+function renderEmbed(templateKey, vars, color, overrides = null) {
+  // DAM-19: per-guild template overrides applied on top of env/default.
+  const tpl = getTemplate(templateKey, { overrides });
   const title = renderTemplate(tpl.title, vars);
   const body = renderTemplate(tpl.body, vars);
   const footer = renderTemplate(tpl.footer, vars);
@@ -78,7 +79,12 @@ export const presenceStatusType = Object.freeze({
         `${PRESENCE_STATUS_TYPE_KEY}.buildMessage: no template for status=${status} surface=${surface}`,
       );
     }
-    const embed = renderEmbed(templateKey, payload.vars, COLOR_BY_STATUS[status]);
+    const embed = renderEmbed(
+      templateKey,
+      payload.vars,
+      COLOR_BY_STATUS[status],
+      payload.templateOverrides ?? null,
+    );
     return { embeds: [embed] };
   },
 

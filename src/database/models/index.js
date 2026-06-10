@@ -8,3 +8,8 @@ export { ActivityLog, ACTIVITY_TYPES } from './ActivityLog.js';
 export { PresenceLog, PRESENCE_STATUSES } from './PresenceLog.js';
 export { AppSession } from './AppSession.js';
 export { AppActivityRecord } from './AppActivityRecord.js';
+export {
+  GuildSettings,
+  APP_LAUNCH_TEMPLATE_FIELDS,
+  PRESENCE_STATUS_TEMPLATE_FIELDS,
+} from './GuildSettings.js';

@@ -16,6 +16,7 @@ import {
 } from './services/presenceAlertService.js';
 import { resetNotificationServiceSingleton } from './notifications/index.js';
 import { resetSnoozeServiceSingleton } from './services/snoozeService.js';
+import { resetGuildSettingsServiceSingleton } from './services/guildSettingsService.js';
 
 function isFatalLoginError(error) {
   if (error instanceof StartupValidationError) return true;
@@ -65,6 +66,7 @@ function installShutdownHandlers(client) {
       resetPresenceAlertServiceSingleton();
       resetNotificationServiceSingleton();
       resetSnoozeServiceSingleton();
+      resetGuildSettingsServiceSingleton();
     } catch (error) {
       logger.error('Error disposing presence/reminder/snooze services', error);
     }

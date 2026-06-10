@@ -159,6 +159,14 @@ const userMonitoringSchema = new Schema(
     lastIdleTimeoutAt: { type: Date, default: null },
     idleTimeoutCount: { type: Number, default: 0, min: 0 },
 
+    // ── Reminder cooldown (DAM-19 /monitor setcooldown) ──────────────────
+    // Optional per-user override of config.reminders.repeatIntervalMs.
+    // null/undefined → use the global. The default-onTimeout handler
+    // reads this at fire time so it picks up the latest value without
+    // restarting the bot. Same clamping as the global (>=0). 0 disables
+    // repeats for this user specifically while keeping the initial DM.
+    reminderCooldownMs: { type: Number, default: null, min: 0 },
+
     // ── Reminder snooze (DAM-10) ─────────────────────────────────────────
     // A user is "currently snoozed" iff snoozedUntil != null && > now. Idle
     // reminders are skipped while snoozed; the session counter is NOT bumped

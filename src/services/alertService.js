@@ -8,6 +8,7 @@ import {
   isUnreachableUserError,
 } from '../notifications/index.js';
 import { APP_LAUNCH_TYPE_KEY } from '../notifications/types/appLaunch.js';
+import { getGuildSettingsService } from './guildSettingsService.js';
 
 /**
  * DAM-14 + DAM-15: application launch alerts.
@@ -98,6 +99,7 @@ export class AlertService {
     activityLogModel = ActivityLog,
     userMonitoringModel = UserMonitoring,
     notificationService = null, // null → resolve via singleton at fire-time
+    guildSettingsService = undefined, // undefined → lazy singleton; null → disable lookup
     options = config.appAlerts,
     log = logger,
   } = {}) {
@@ -107,6 +109,19 @@ export class AlertService {
     this.options = options;
     this.logger = log;
     this._notificationServiceOverride = notificationService;
+    // DAM-19: guild-level alert channel override lookup. Lazy-resolved
+    // via the singleton on first call when undefined; explicit `null`
+    // disables the lookup entirely (used by older tests that don't
+    // boot the singleton).
+    if (guildSettingsService === null) {
+      this._guildSettingsService = null;
+    } else if (guildSettingsService === undefined) {
+      // Resolved on first use to avoid a hard import cycle at boot.
+      this._guildSettingsService = null;
+      this._lazyGuildSettings = true;
+    } else {
+      this._guildSettingsService = guildSettingsService;
+    }
 
     // In-memory dedup: key -> expiresAt (ms epoch). Per-instance state
     // (not framework state), survives only while the process is up.
@@ -125,6 +140,19 @@ export class AlertService {
   /** Resolve the notification framework lazily (after potential client attach). */
   _resolveNotificationService() {
     return this._notificationServiceOverride ?? getNotificationService();
+  }
+
+  /**
+   * Lazy-resolve the guild settings singleton on first call. We don't
+   * eagerly resolve in the constructor because tests construct
+   * AlertService before the singleton's Mongo connection exists; the
+   * lazy form lets them keep working without explicit null-injection.
+   */
+  _resolveGuildSettingsService() {
+    if (this._guildSettingsService) return this._guildSettingsService;
+    if (!this._lazyGuildSettings) return null;
+    this._guildSettingsService = getGuildSettingsService();
+    return this._guildSettingsService;
   }
 
   /** Sliding-window dedup: see DAM-14 README for the rationale. */
@@ -186,9 +214,28 @@ export class AlertService {
     }
   }
 
-  async resolveAlertChannel() {
+  /**
+   * Resolve the channel to post app launch announcements into.
+   * DAM-19: per-guild override from `guild_settings.alerts.appChannelId`
+   * takes precedence over the env-config channel ID. The guild-settings
+   * service is read with a 30s TTL cache, so this stays cheap even on
+   * busy servers. Falls through to env config when:
+   *   - no guildId was supplied (legacy callers / tests)
+   *   - no override is set for the guild
+   *   - the override read failed (service swallows errors and returns null)
+   */
+  async resolveAlertChannel({ guildId = null } = {}) {
     if (!this.client) return null;
-    const channelId = this.options?.channelId;
+    let channelId = null;
+    const settingsSvc = this._resolveGuildSettingsService();
+    if (guildId && settingsSvc) {
+      try {
+        channelId = await settingsSvc.resolveAlertChannelId(guildId, 'app');
+      } catch (err) {
+        this.logger.error('alertService.resolveAlertChannel: guildSettings lookup failed', err);
+      }
+    }
+    channelId = channelId || this.options?.channelId || null;
     if (!channelId) return null;
     try {
       const cached = this.client.channels.cache.get(channelId);
@@ -369,7 +416,7 @@ export class AlertService {
     let resolvedChannel = null;
     let channelPreDispatchOutcome = null; // 'failed' | null
     if (effective.channel) {
-      resolvedChannel = await this.resolveAlertChannel();
+      resolvedChannel = await this.resolveAlertChannel({ guildId });
       if (!resolvedChannel) {
         await this.writeActivityLog({
           activityType: 'app_alert_failed',
@@ -444,10 +491,24 @@ export class AlertService {
       };
     }
 
+    // DAM-19: pre-resolve guild-level template overrides so
+    // buildMessage stays synchronous in the notification framework.
+    // Missing service or read failure → null → env/default templates.
+    let templateOverrides = null;
+    const settingsSvc = this._resolveGuildSettingsService();
+    if (settingsSvc && guildId) {
+      try {
+        const s = await settingsSvc.get(guildId);
+        templateOverrides = s.templates?.appLaunch ?? null;
+      } catch (err) {
+        this.logger.error('alertService.notifyAppLaunch: template lookup failed', err);
+      }
+    }
+
     const notificationService = this._resolveNotificationService();
     const dispatchResult = await notificationService.dispatch({
       type: APP_LAUNCH_TYPE_KEY,
-      payload: { summary, vars, sessionId },
+      payload: { summary, vars, sessionId, templateOverrides },
       recipient: {
         channel: resolvedChannel,
         dm: user,

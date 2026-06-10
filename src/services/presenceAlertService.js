@@ -4,6 +4,7 @@ import { ActivityLog, UserMonitoring } from '../database/models/index.js';
 import { buildStatusVars } from './presenceAlertTemplates.js';
 import { getNotificationService } from '../notifications/index.js';
 import { PRESENCE_STATUS_TYPE_KEY } from '../notifications/types/presenceStatus.js';
+import { getGuildSettingsService } from './guildSettingsService.js';
 
 /**
  * DAM-16: presence status alerts (online / offline / idle / dnd).
@@ -99,6 +100,7 @@ export class PresenceAlertService {
     activityLogModel = ActivityLog,
     userMonitoringModel = UserMonitoring,
     notificationService = null,
+    guildSettingsService = undefined,
     options = config.presenceAlerts,
     log = logger,
   } = {}) {
@@ -107,6 +109,16 @@ export class PresenceAlertService {
     this.UserMonitoring = userMonitoringModel;
     this.options = options;
     this.logger = log;
+    // DAM-19: per-guild override resolver, lazy. See alertService for
+    // the same pattern + rationale.
+    if (guildSettingsService === null) {
+      this._guildSettingsService = null;
+    } else if (guildSettingsService === undefined) {
+      this._guildSettingsService = null;
+      this._lazyGuildSettings = true;
+    } else {
+      this._guildSettingsService = guildSettingsService;
+    }
     this._notificationServiceOverride = notificationService;
 
     // Per-instance flapping-protection dedup: key → expiresAt (ms epoch).
@@ -201,9 +213,21 @@ export class PresenceAlertService {
     }
   }
 
-  async resolveAlertChannel() {
+  async resolveAlertChannel({ guildId = null } = {}) {
     if (!this.client) return null;
-    const channelId = this.options?.channelId;
+    let channelId = null;
+    const settingsSvc = this._resolveGuildSettingsService();
+    if (guildId && settingsSvc) {
+      try {
+        channelId = await settingsSvc.resolveAlertChannelId(guildId, 'presence');
+      } catch (err) {
+        this.logger.error(
+          'presenceAlertService.resolveAlertChannel: guildSettings lookup failed',
+          err,
+        );
+      }
+    }
+    channelId = channelId || this.options?.channelId || null;
     if (!channelId) return null;
     try {
       const cached = this.client.channels.cache.get(channelId);
@@ -213,6 +237,13 @@ export class PresenceAlertService {
       this.logger.error('presenceAlertService.resolveAlertChannel failed', error);
       return null;
     }
+  }
+
+  _resolveGuildSettingsService() {
+    if (this._guildSettingsService) return this._guildSettingsService;
+    if (!this._lazyGuildSettings) return null;
+    this._guildSettingsService = getGuildSettingsService();
+    return this._guildSettingsService;
   }
 
   async writeActivityLog({ activityType, discordUserId, guildId, content, metadata, timestamp }) {
@@ -384,7 +415,7 @@ export class PresenceAlertService {
     let resolvedChannel = null;
     let channelPreDispatchOutcome = null;
     if (effective.channel) {
-      resolvedChannel = await this.resolveAlertChannel();
+      resolvedChannel = await this.resolveAlertChannel({ guildId: transition.guildId });
       if (!resolvedChannel) {
         await this.writeActivityLog({
           activityType: 'presence_alert_failed',
@@ -447,12 +478,26 @@ export class PresenceAlertService {
       };
     }
 
+    // DAM-19: pre-resolve guild-level template overrides for the
+    // presenceStatus type. Same lazy-singleton pattern as appLaunch.
+    let templateOverrides = null;
+    const settingsSvc = this._resolveGuildSettingsService();
+    if (settingsSvc && transition.guildId) {
+      try {
+        const s = await settingsSvc.get(transition.guildId);
+        templateOverrides = s.templates?.presenceStatus ?? null;
+      } catch (err) {
+        this.logger.error('presenceAlertService.notifyStatusChange: template lookup failed', err);
+      }
+    }
+
     const notificationService = this._resolveNotificationService();
     const dispatchResult = await notificationService.dispatch({
       type: PRESENCE_STATUS_TYPE_KEY,
       payload: {
         transition,
         vars,
+        templateOverrides,
       },
       recipient: {
         channel: resolvedChannel,

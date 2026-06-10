@@ -127,18 +127,59 @@ function pickEnvTemplate(envKey, fallback) {
 }
 
 /**
- * Resolves the active template with env overrides applied. Returns a
- * shallow-cloned `{ title, body, footer }`. Throws on unknown key so
- * a misconfigured caller fails loudly rather than silently sending
- * an empty embed.
+ * DAM-19: map (templateKey, field) → guild-settings field name. Only
+ * channel-surface overrides are exposed via `/monitor setmessage` in
+ * v1 — DM-surface templates remain env-only because DMs are by far
+ * the less customized surface and doubling the schema width isn't
+ * justified yet.
+ *
+ * Returns null when the (templateKey, field) pair has no
+ * guild-settings equivalent — caller treats null as "no override
+ * available, fall back to env".
  */
-export function getTemplate(key) {
+function guildSettingsFieldFor(templateKey, field) {
+  // Only `body` and `title` are exposed for channel-surface keys.
+  // Mapping mirrors the GuildSettings.PRESENCE_STATUS_TEMPLATE_FIELDS list.
+  if (field !== 'title' && field !== 'body') return null;
+  const map = {
+    [TEMPLATE_KEYS.STATUS_ONLINE_CHANNEL]:
+      field === 'title' ? 'onlineChannelTitle' : 'onlineChannelBody',
+    [TEMPLATE_KEYS.STATUS_OFFLINE_CHANNEL]:
+      field === 'title' ? 'offlineChannelTitle' : 'offlineChannelBody',
+    [TEMPLATE_KEYS.STATUS_IDLE_CHANNEL]: field === 'title' ? 'idleChannelTitle' : 'idleChannelBody',
+    [TEMPLATE_KEYS.STATUS_DND_CHANNEL]: field === 'title' ? 'dndChannelTitle' : 'dndChannelBody',
+  };
+  return map[templateKey] ?? null;
+}
+
+/**
+ * Resolves the active template. Precedence (first non-empty wins):
+ *   1. `overrides` — pre-resolved per-guild values from
+ *      `guild_settings.templates.presenceStatus` (DAM-19)
+ *   2. Environment variable
+ *   3. Built-in default
+ *
+ * Returns a shallow-cloned `{ title, body, footer }`. Throws on
+ * unknown key so a misconfigured caller fails loudly.
+ *
+ * `overrides` is the raw guild-settings `templates.presenceStatus`
+ * subdocument; we look up the field name from the (key, field) map.
+ */
+export function getTemplate(key, { overrides = null } = {}) {
   const base = DEFAULT_TEMPLATES[key];
   if (!base) throw new Error(`Unknown presence alert template: ${key}`);
+  const pick = (field, fallback) => {
+    const guildField = guildSettingsFieldFor(key, field);
+    if (guildField) {
+      const o = overrides?.[guildField];
+      if (typeof o === 'string' && o.length > 0) return o;
+    }
+    return pickEnvTemplate(envKeyFor(key, field), fallback);
+  };
   return {
-    title: pickEnvTemplate(envKeyFor(key, 'title'), base.title),
-    body: pickEnvTemplate(envKeyFor(key, 'body'), base.body),
-    footer: pickEnvTemplate(envKeyFor(key, 'footer'), base.footer),
+    title: pick('title', base.title),
+    body: pick('body', base.body),
+    footer: pick('footer', base.footer),
   };
 }
 

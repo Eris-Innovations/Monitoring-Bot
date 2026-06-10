@@ -179,6 +179,30 @@ export function makeDefaultIdleTimeoutHandler({
     try {
       const isFirstFire = !session || session.reminderCount === 0;
 
+      // DAM-19: per-user reminder cooldown override (`/monitor setcooldown`).
+      // We do ONE Mongo read here per fire — added cost is dominated by
+      // the audit-row writes below. null/undefined → fall back to
+      // config.reminders.repeatIntervalMs (the global default).
+      let effectiveRepeatIntervalMs = reminderOptions?.repeatIntervalMs ?? 0;
+      try {
+        const userDoc = await userMonitoringModel
+          .findOne({ discordUserId, guildId })
+          .select({ reminderCooldownMs: 1 })
+          .lean();
+        if (
+          userDoc &&
+          typeof userDoc.reminderCooldownMs === 'number' &&
+          userDoc.reminderCooldownMs >= 0
+        ) {
+          effectiveRepeatIntervalMs = userDoc.reminderCooldownMs;
+        }
+      } catch (err) {
+        log.warn(
+          `idle-timer: reminderCooldownMs lookup failed for ${guildId}:${discordUserId}`,
+          err,
+        );
+      }
+
       // First fire of an idle session → write the canonical `idle_timeout` audit row
       // and bump the lifetime counter on `users_monitoring`. Repeats skip this so
       // we don't double-count the same idle event.
@@ -257,12 +281,12 @@ export function makeDefaultIdleTimeoutHandler({
           0,
           (sendResult.snoozedUntil?.getTime?.() ?? 0) - Date.now(),
         );
-        const nextDelay = Math.max(reminderOptions?.repeatIntervalMs ?? 0, msUntilSnoozeEnds);
+        const nextDelay = Math.max(effectiveRepeatIntervalMs, msUntilSnoozeEnds);
 
         if (
           sessionTracker &&
           scheduleNext &&
-          reminderOptions?.repeatIntervalMs > 0 &&
+          effectiveRepeatIntervalMs > 0 &&
           nextDelay > 0 &&
           sessionTracker.has({ discordUserId, guildId }) &&
           (session?.reminderCount ?? 0) < maxReminders
@@ -299,20 +323,20 @@ export function makeDefaultIdleTimeoutHandler({
       if (
         sessionTracker &&
         scheduleNext &&
-        reminderOptions?.repeatIntervalMs > 0 &&
+        effectiveRepeatIntervalMs > 0 &&
         sessionTracker.has({ discordUserId, guildId })
       ) {
         if (reminderNumber < maxReminders) {
           scheduleNext({
             discordUserId,
             guildId,
-            timeoutMs: reminderOptions.repeatIntervalMs,
+            timeoutMs: effectiveRepeatIntervalMs,
             idleSince,
             context: { isRepeat: true, reminderCount: reminderNumber },
           });
           log.debug?.(
             `idle-timer: scheduled repeat ${reminderNumber + 1}/${maxReminders} ` +
-              `for ${guildId}:${discordUserId} in ${reminderOptions.repeatIntervalMs}ms.`,
+              `for ${guildId}:${discordUserId} in ${effectiveRepeatIntervalMs}ms.`,
           );
         } else if (session && !session.maxReached) {
           session.maxReached = true;

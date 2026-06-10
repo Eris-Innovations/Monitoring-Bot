@@ -22,8 +22,11 @@ import { TEMPLATE_KEYS, getTemplate, renderTemplate } from '../../services/alert
 
 export const APP_LAUNCH_TYPE_KEY = 'app_launch';
 
-function renderEmbed(templateKey, vars) {
-  const tpl = getTemplate(templateKey);
+function renderEmbed(templateKey, vars, overrides = null) {
+  // DAM-19: when `overrides` is set, the per-guild template values
+  // pre-resolved by AlertService.notifyAppLaunch take precedence over
+  // env/default. See alertTemplates.getTemplate for the precedence chain.
+  const tpl = getTemplate(templateKey, { overrides });
   const title = renderTemplate(tpl.title, vars);
   const body = renderTemplate(tpl.body, vars);
   const footer = renderTemplate(tpl.footer, vars);
@@ -52,7 +55,7 @@ export const appLaunchType = Object.freeze({
     }
     const templateKey =
       adapterName === 'dm' ? TEMPLATE_KEYS.APP_LAUNCH_DM : TEMPLATE_KEYS.APP_LAUNCH_CHANNEL;
-    const embed = renderEmbed(templateKey, payload.vars);
+    const embed = renderEmbed(templateKey, payload.vars, payload.templateOverrides ?? null);
     return { embeds: [embed] };
   },
 

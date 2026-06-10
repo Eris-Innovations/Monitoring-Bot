@@ -43,29 +43,47 @@ function pickEnvTemplate(envKey, fallback) {
 }
 
 /**
- * Resolves the active template, applying env-var overrides where present.
- * Pure: reads `process.env` via closure but returns a plain object.
+ * Resolves the active template. Precedence (first non-empty wins):
+ *   1. `overrides` object (DAM-19: per-guild override pre-resolved by the
+ *      caller from `guild_settings.templates.appLaunch`)
+ *   2. Environment variable
+ *   3. Built-in default
  *
- * Env keys (per AC item "Format app launch messages"):
+ * `overrides` shape matches the per-guild field names exactly so the
+ * service layer can pass through the schema doc untouched:
+ *
+ *   { channelTitle, channelBody, channelFooter, dmTitle, dmBody, dmFooter }
+ *
+ * Env keys:
  *   - APP_ALERT_LAUNCH_CHANNEL_TITLE / _BODY / _FOOTER
  *   - APP_ALERT_LAUNCH_DM_TITLE      / _BODY / _FOOTER
+ *
+ * Pure: never reads from the DB. Per-guild overrides arrive
+ * pre-resolved on `overrides` so this stays callable from the
+ * synchronous `buildMessage` path of the notification framework.
  */
-export function getTemplate(key = TEMPLATE_KEYS.APP_LAUNCH_CHANNEL) {
+export function getTemplate(key = TEMPLATE_KEYS.APP_LAUNCH_CHANNEL, { overrides = null } = {}) {
   const base = DEFAULT_TEMPLATES[key];
   if (!base) throw new Error(`Unknown alert template: ${key}`);
 
+  const pick = (overrideField, envKey, fallback) => {
+    const o = overrides?.[overrideField];
+    if (typeof o === 'string' && o.length > 0) return o;
+    return pickEnvTemplate(envKey, fallback);
+  };
+
   if (key === TEMPLATE_KEYS.APP_LAUNCH_CHANNEL) {
     return {
-      title: pickEnvTemplate('APP_ALERT_LAUNCH_CHANNEL_TITLE', base.title),
-      body: pickEnvTemplate('APP_ALERT_LAUNCH_CHANNEL_BODY', base.body),
-      footer: pickEnvTemplate('APP_ALERT_LAUNCH_CHANNEL_FOOTER', base.footer),
+      title: pick('channelTitle', 'APP_ALERT_LAUNCH_CHANNEL_TITLE', base.title),
+      body: pick('channelBody', 'APP_ALERT_LAUNCH_CHANNEL_BODY', base.body),
+      footer: pick('channelFooter', 'APP_ALERT_LAUNCH_CHANNEL_FOOTER', base.footer),
     };
   }
   if (key === TEMPLATE_KEYS.APP_LAUNCH_DM) {
     return {
-      title: pickEnvTemplate('APP_ALERT_LAUNCH_DM_TITLE', base.title),
-      body: pickEnvTemplate('APP_ALERT_LAUNCH_DM_BODY', base.body),
-      footer: pickEnvTemplate('APP_ALERT_LAUNCH_DM_FOOTER', base.footer),
+      title: pick('dmTitle', 'APP_ALERT_LAUNCH_DM_TITLE', base.title),
+      body: pick('dmBody', 'APP_ALERT_LAUNCH_DM_BODY', base.body),
+      footer: pick('dmFooter', 'APP_ALERT_LAUNCH_DM_FOOTER', base.footer),
     };
   }
   return { ...base };
