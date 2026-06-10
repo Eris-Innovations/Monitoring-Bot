@@ -6,6 +6,7 @@ import { IdleTimerManager } from './idleTimerManager.js';
 import { getPresenceAlertService } from './presenceAlertService.js';
 import { getReminderService } from './reminderService.js';
 import { ReminderSessionTracker } from './reminderSessionTracker.js';
+import { getActivityLoggingService } from './activityLoggingService.js';
 
 const VALID_STATUSES = new Set(['online', 'idle', 'dnd', 'offline']);
 
@@ -146,6 +147,12 @@ export function makeDefaultIdleTimeoutHandler({
   activityLogModel = ActivityLog,
   userMonitoringModel = UserMonitoring,
   reminderService = null, // lazy-resolved via getReminderService() if null
+  // DAM-22: when supplied, the typed `logIdleTimeout` path is used in
+  // preference to a raw `activityLogModel.create`. Tests pass an
+  // explicit service to assert the wiring; production wires the
+  // singleton in src/index.js. `undefined` = use singleton at runtime.
+  // `null` = legacy mode (direct ActivityLog.create as before DAM-22).
+  activityLoggingService = undefined,
   sessionTracker = null,
   scheduleNext = null,
   reminderOptions = config.reminders,
@@ -206,18 +213,37 @@ export function makeDefaultIdleTimeoutHandler({
       // First fire of an idle session → write the canonical `idle_timeout` audit row
       // and bump the lifetime counter on `users_monitoring`. Repeats skip this so
       // we don't double-count the same idle event.
+      //
+      // DAM-22: prefer the typed `activityLoggingService.logIdleTimeout`
+      // path (with TTL retention, pruning, optional batching). Fall
+      // back to a direct `activityLogModel.create` when the service
+      // is explicitly disabled (test mode) or not supplied. The
+      // behaviour seen by Mongo is identical either way; the service
+      // is the recommended path for new code.
       if (isFirstFire) {
+        const auditWritePromise =
+          activityLoggingService === null
+            ? activityLogModel.create({
+                discordUserId,
+                guildId,
+                activityType: 'idle_timeout',
+                channelId: null,
+                channelName: null,
+                content: `Idle timeout fired (${Math.round(timeoutMs / 1000)}s threshold)`,
+                metadata: { timeoutMs, idleSince, idleForMs },
+                timestamp: firedAt,
+              })
+            : (activityLoggingService ?? getActivityLoggingService()).logIdleTimeout({
+                discordUserId,
+                guildId,
+                timeoutMs,
+                idleSince,
+                idleForMs,
+                timestamp: firedAt,
+              });
+
         const [activityResult, monitoringResult] = await Promise.allSettled([
-          activityLogModel.create({
-            discordUserId,
-            guildId,
-            activityType: 'idle_timeout',
-            channelId: null,
-            channelName: null,
-            content: `Idle timeout fired (${Math.round(timeoutMs / 1000)}s threshold)`,
-            metadata: { timeoutMs, idleSince, idleForMs },
-            timestamp: firedAt,
-          }),
+          auditWritePromise,
           userMonitoringModel.updateOne(
             { discordUserId, guildId },
             {

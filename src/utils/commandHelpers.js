@@ -131,6 +131,96 @@ export function toShortTimestamp(date) {
   return `<t:${Math.floor(date.getTime() / 1000)}:f>`;
 }
 
+// ── Date / window parsing (DAM-23) ──────────────────────────────────────────
+
+/**
+ * Parse a slash-command "date" string. Accepts two forms:
+ *
+ *   - ISO-8601 date / datetime: "2026-06-01", "2026-06-01T12:00:00Z"
+ *   - Relative duration: "24h", "7d" — interpreted as "now minus N"
+ *
+ * The relative form is what operators reach for first ("logs from
+ * the last 24 hours") and ISO is the escape hatch for precise
+ * bounds. We attempt ISO first because `parseDurationMs("2026")`
+ * returns 2026ms (i.e. valid duration parse), which would silently
+ * misinterpret a year-as-date as a tiny duration.
+ *
+ * Returns a Date or null on failure. The reference timestamp `now`
+ * is injectable for tests.
+ */
+export function parseDateOption(input, { now = () => Date.now() } = {}) {
+  if (input === null || input === undefined) return null;
+  const raw = String(input).trim();
+  if (!raw) return null;
+
+  // ISO heuristic: any string containing '-' or 'T' is likely ISO.
+  // We don't want to send pure-digit strings like "24" or "1h" into
+  // `new Date()` — JS will happily parse "24" as a year.
+  const looksIso = /[-T]/.test(raw);
+  if (looksIso) {
+    const d = new Date(raw);
+    if (Number.isFinite(d.getTime())) return d;
+    return null;
+  }
+  // Relative duration → now - duration.
+  const ms = parseDurationMs(raw);
+  if (ms === null || ms < 0) return null;
+  return new Date(now() - ms);
+}
+
+/**
+ * Parse the (`since`, `until`) pair from a command. Both strings are
+ * optional; either can be null/undefined/blank for "no bound". The
+ * `since` argument may be a relative duration (interpreted backwards
+ * from `now`); `until` may also be relative (also backwards from
+ * `now`, useful for "before yesterday" style bounds).
+ *
+ * Returns:
+ *   { since: Date|null, until: Date|null, error: string|null }
+ *
+ * Where `error` is a user-facing message describing the first parse
+ * failure, or null on success. Callers reply with the error and
+ * bail.
+ *
+ *   parseSinceUntilWindow({ since: '24h' })
+ *     → { since: now - 24h, until: null, error: null }
+ *
+ *   parseSinceUntilWindow({ since: '2026-06-01', until: '2026-06-08' })
+ *     → { since: 2026-06-01, until: 2026-06-08, error: null }
+ *
+ *   parseSinceUntilWindow({ since: 'whenever' })
+ *     → { since: null, until: null, error: 'Invalid `since`: …' }
+ */
+export function parseSinceUntilWindow({ since = null, until = null, now = () => Date.now() } = {}) {
+  const result = { since: null, until: null, error: null };
+  if (since !== null && since !== undefined && String(since).trim() !== '') {
+    const d = parseDateOption(since, { now });
+    if (!d) {
+      result.error =
+        `Invalid \`since\` value \`${since}\`. ` +
+        'Use a duration like `24h`, `7d`, or an ISO date like `2026-06-01`.';
+      return result;
+    }
+    result.since = d;
+  }
+  if (until !== null && until !== undefined && String(until).trim() !== '') {
+    const d = parseDateOption(until, { now });
+    if (!d) {
+      result.error =
+        `Invalid \`until\` value \`${until}\`. ` +
+        'Use a duration like `1h`, or an ISO date like `2026-06-08`.';
+      return result;
+    }
+    result.until = d;
+  }
+  // Cross-validate: if both supplied, since must be <= until.
+  if (result.since && result.until && result.since > result.until) {
+    result.error = '`since` must be earlier than `until`.';
+    return result;
+  }
+  return result;
+}
+
 // ── UserMonitoring upsert ───────────────────────────────────────────────────
 
 /**

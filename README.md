@@ -63,12 +63,17 @@ Monitoring-Bot/
 │   └── seed.js                    # Seeds sample data
 ├── src/
 │   ├── commands/                  # Slash command modules (auto-loaded)
+│   │   ├── monitor.js             # DAM-19: /monitor admin suite (11 subcommands)
+│   │   ├── activity.js            # DAM-20: /activity user suite (5 subcommands)
+│   │   ├── ping.js / checkin.js / break.js / checkout.js
+│   │   └── index.js
 │   ├── config/                    # Env loading + validation
 │   ├── database/
 │   │   ├── index.js               # Mongoose connection (singleton)
 │   │   └── models/
 │   │       ├── UserMonitoring.js
 │   │       ├── ActivityLog.js
+│   │       ├── GuildSettings.js   # DAM-19: per-guild channel/template overrides
 │   │       └── index.js
 │   ├── events/                    # Discord event handlers (auto-loaded)
 │   │   ├── ready.js
@@ -92,7 +97,14 @@ Monitoring-Bot/
 │   │   ├── alertService.js             # App launch alerts: channel + DM delivery (DAM-14)
 │   │   ├── alertTemplates.js           # Templates + buildLaunchVars for app alerts (DAM-14)
 │   │   ├── presenceAlertService.js     # Presence status alerts: channel + DM delivery (DAM-16)
-│   │   └── presenceAlertTemplates.js   # Templates + buildStatusVars for presence alerts (DAM-16)
+│   │   ├── presenceAlertTemplates.js   # Templates + buildStatusVars for presence alerts (DAM-16)
+│   │   ├── guildSettingsService.js     # DAM-19: per-guild channel/template overrides + TTL cache
+│   │   └── activityLoggingService.js   # DAM-22: centralised audit-row facade (TTL, batching, sampling)
+│   ├── permissions/                    # DAM-21: permission framework
+│   │   ├── errors.js                   # PermissionDeniedError + renderPermissionDenied
+│   │   ├── guard.js                    # runPermissionGuard decision matrix
+│   │   ├── roles.js                    # hasAdministrator / isGuildOwner / memberHasAnyRole / ...
+│   │   └── index.js                    # Public exports
 │   ├── notifications/                  # DAM-15: unified notification framework
 │   │   ├── notificationService.js      # Orchestrator: type + adapter registries, dispatch
 │   │   ├── retry.js                    # deliverWithRetry: exp-backoff + jitter + Retry-After
@@ -111,7 +123,8 @@ Monitoring-Bot/
 │   │   └── validate.js            # Startup validation checks
 │   ├── utils/
 │   │   ├── logger.js
-│   │   └── retry.js               # Exponential-backoff retry
+│   │   ├── retry.js               # Exponential-backoff retry
+│   │   └── commandHelpers.js      # DAM-19/20: parseDuration / replyEmbed / getOrCreateMonitoring
 │   └── index.js                   # Entry point
 ├── .env.example
 ├── eslint.config.js               # ESLint flat config
@@ -1598,6 +1611,332 @@ tiers:
   `attempts=2`; 4xx fails immediately without retrying. A combined
   DM + webhook fan-out produces two separate audit rows with distinct
   surfaces.
+
+## Admin command suite (DAM-19)
+
+`/monitor` is the administrator-facing command group for server-level
+configuration and per-user management. All 11 subcommands are gated
+by the DAM-21 permission guard — see the [Permission management
+(DAM-21)](#permission-management-dam-21) section for the access
+matrix.
+
+### Subcommand reference
+
+| Subcommand                                  | What it does                                                                                                                                                                                                                                                          |
+| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/monitor setup`                            | Read-only summary of current configuration — global toggles, idle/reminder settings, alert channels, and any per-guild overrides set via `setchannel` / `setmessage`.                                                                                                 |
+| `/monitor status [user]`                    | Per-user profile when `user:` is supplied; otherwise a guild-wide summary (members in guild, monitoring enabled, presence breakdown).                                                                                                                                 |
+| `/monitor enable <user>`                    | Upserts a `users_monitoring` record and sets `monitoringEnabled=true`. Rejects bot users unless `MEMBER_INCLUDE_BOTS=true`.                                                                                                                                           |
+| `/monitor disable <user>`                   | Sets `monitoringEnabled=false` on an existing record. Warns when no record exists (no implicit upsert).                                                                                                                                                               |
+| `/monitor setidle <user> <duration>`        | Per-user override of `idleTimeoutMs` (DAM-7). Accepts `15m`, `1h30m`, `60s`, etc. Pass `default` or `off` to clear. Clamped against `IDLE_TIMER_MIN_MS` / `IDLE_TIMER_MAX_MS`.                                                                                        |
+| `/monitor setcooldown <user> <duration>`    | Per-user override of the reminder repeat interval. Pass `0` to fire only the initial reminder (no repeats); `default` to clear. Honored by the presence-tracker handler on every fire.                                                                                |
+| `/monitor setchannel <channel> [type]`      | Guild-scoped channel override stored in `guild_settings.alerts`. `type:` is `app`, `presence`, or `both` (default). Takes precedence over env config. Restricted to text + announcement channels.                                                                     |
+| `/monitor setmessage <type> <field> [text]` | Guild-scoped template override stored in `guild_settings.templates`. `type:` is `app_launch` or `presence_status`; `field:` is one of the per-type field names (see schema). Omitting `text:` clears the override. Length-capped at 256 (title/footer) / 2000 (body). |
+| `/monitor logs <user> [type] [limit]`       | Reads `activity_logs` for a user; optional `type:` filter, `limit:` 1–25 (default 10). Renders as a relative-time list.                                                                                                                                               |
+| `/monitor report [period]`                  | Aggregate activity across the guild for the last `period:` (`24h` default, `1m`–`30d` accepted). Groups by activity type and top users.                                                                                                                               |
+| `/monitor reset <user> [scope]`             | Resets per-user state. `scope:` is `all` (default), `counters`, `snooze`, or `settings`. Cancels in-memory snooze when applicable.                                                                                                                                    |
+
+### Storage surfaces
+
+- **`users_monitoring`** — per-user state. New field `reminderCooldownMs`
+  (nullable) is the override target for `/monitor setcooldown`.
+  Migration `20260611000013-add-admin-command-surface.cjs` extends
+  the validator to allow the new field.
+- **`guild_settings`** — NEW collection, one document per guild. Holds
+  the channel overrides set by `/monitor setchannel`
+  (`alerts.appChannelId`, `alerts.presenceChannelId`) and the
+  template overrides set by `/monitor setmessage`
+  (`templates.appLaunch.*`, `templates.presenceStatus.*`). Read
+  through `guildSettingsService` with a 30-second TTL cache so the
+  alert hot path stays fast.
+
+### Override precedence
+
+For both alert channels and templates, the precedence chain is:
+
+1. **Per-guild override** (from `guild_settings`)
+2. **Environment variable** (e.g. `APP_ALERTS_CHANNEL_ID`,
+   `APP_ALERT_LAUNCH_CHANNEL_TITLE`)
+3. **Built-in default** (in `alertTemplates.js` / `presenceAlertTemplates.js`)
+
+The alert services pre-resolve overrides before dispatch and pass
+them on the notification payload — that keeps `buildMessage`
+synchronous in the notification framework (no DB calls in the
+embed-render path).
+
+## User command suite (DAM-20)
+
+`/activity` is the user-facing command group. Every subcommand
+operates on the invoker — there is no `user:` option, so there's no
+way to manage another user's data from this surface. The DAM-21
+guard enforces `level: user` + `guildOnly: true`.
+
+| Subcommand                         | What it does                                                                                                                                                                                                                   |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `/activity optout`                 | Sets `monitoringEnabled=false` on the invoker's record. Existing logs and counters are preserved (data deletion requires an admin via `/monitor reset`). Returns a friendly "already opted out" message when no record exists. |
+| `/activity optin`                  | Upserts the invoker's `users_monitoring` record (or re-enables a previously-opted-out one). Stamps `addedBy=<self>` for audit traceability.                                                                                    |
+| `/activity status`                 | Returns the invoker's own monitoring profile — current status, last seen, effective idle timeout / cooldown, transition counts, and active snooze. Mirrors `/monitor status user:<self>` but skipping the admin gate.          |
+| `/activity snooze [duration]`      | Applies a snooze (DAM-10 `SnoozeService`) for the invoker. Defaults to `SNOOZE_DEFAULT_DURATION_MS` when no `duration:` is supplied. Auto-creates the monitoring record if absent (user engagement implies consent).           |
+| `/activity history [type] [limit]` | Reads the invoker's `activity_logs`. Same filter + limit semantics as `/monitor logs` but scoped to self.                                                                                                                      |
+
+## Permission management (DAM-21)
+
+The DAM-21 permission framework wraps EVERY slash command with a
+guard that runs BEFORE the command's `execute`. The guard returns
+silently on pass and throws a `PermissionDeniedError` on reject;
+the interaction handler catches and renders a uniform ephemeral
+embed via `renderPermissionDenied`.
+
+### Architecture
+
+```
+src/permissions/
+├── index.js     # public exports
+├── errors.js    # PermissionDeniedError + render
+├── guard.js     # runPermissionGuard(command, interaction)
+└── roles.js     # hasAdministrator, isGuildOwner, memberHasAnyRole, ...
+```
+
+### Decision matrix
+
+| Command descriptor                                     | Pass conditions                                                                  | Failure reason   |
+| ------------------------------------------------------ | -------------------------------------------------------------------------------- | ---------------- |
+| `level: 'admin'`, DM invocation                        | —                                                                                | `NO_GUILD`       |
+| `level: 'admin'`, no member resolved                   | —                                                                                | `NO_MEMBER`      |
+| `level: 'admin'`                                       | invoker has `Administrator` perm                                                 | pass             |
+| `level: 'admin'`                                       | invoker is guild owner AND `allowOwner !== false`                                | pass             |
+| `level: 'admin'`                                       | invoker has any role in `PERMISSIONS_ADMIN_ROLE_IDS` OR per-command `allowRoles` | pass             |
+| `level: 'admin'`, none of above                        | —                                                                                | `ADMIN_REQUIRED` |
+| `level: 'user'`, `guildOnly: true`, DM                 | —                                                                                | `NO_GUILD`       |
+| `level: 'user'`, `requireSelf: true`, target ≠ invoker | —                                                                                | `NOT_SELF`       |
+| anything else                                          | —                                                                                | pass             |
+
+### Role-based access control
+
+By default ONLY users with Discord's `Administrator` permission can
+run `/monitor *`. To delegate without granting Discord-wide admin:
+
+1. Create a moderator role in Discord (e.g. "Bot Admin").
+2. Copy the role ID (Server Settings → Roles → right-click → Copy ID).
+3. Set `PERMISSIONS_ADMIN_ROLE_IDS=role-id-1,role-id-2` in `.env`.
+4. Restart the bot.
+
+The guard treats global env-level allowlists and per-command
+`allowRoles` lists as a UNION — a member needs only one matching
+role to pass. Both lists are surfaced in the denial embed's footer
+so users know who to ask.
+
+### Error rendering
+
+`renderPermissionDenied(err)` produces an embed with:
+
+- Title from `error.title` (one per reason — "Administrator
+  permission required", "Server required", "You can only run this
+  for yourself", etc.)
+- Description from `error.body` (action-oriented copy that tells
+  the user how to gain access).
+- Color from `error.severity` (info → blurple, warning → yellow,
+  error → red).
+- Footer with the command name and (for admin-required errors) the
+  list of allowed role mentions.
+
+Set `PERMISSIONS_EPHEMERAL_ERRORS=false` to render permission errors
+publicly in the channel — useful in audit-heavy servers.
+
+### Adding the guard to a new command
+
+Every command file in `src/commands/` exports a `permission`
+descriptor next to `data` / `execute`:
+
+```12:21:src/commands/activity.js
+import { PermissionFlagsBits, SlashCommandBuilder } from 'discord.js';
+import { config } from '../config/index.js';
+import { ActivityLog, UserMonitoring } from '../database/models/index.js';
+import { getSnoozeService } from '../services/snoozeService.js';
+import {
+  formatDurationHuman,
+  getOrCreateMonitoring,
+  parseDurationMs,
+  replyEmbed,
+  toRelativeTimestamp,
+  toShortTimestamp,
+} from '../utils/commandHelpers.js';
+```
+
+The interaction handler at `src/events/interactionCreate.js` runs
+the guard automatically — no per-command wiring needed beyond the
+descriptor.
+
+### Testing
+
+`scripts/test-permissions.js` exercises the full decision matrix
+without Mongo (the permissions module has no DB coupling):
+
+- Pure role helpers (`hasAdministrator`, `isGuildOwner`,
+  `memberRoleIds`, `memberHasAnyRole`, `resolveAllowedRoleIds`).
+- Error class + renderer for every reason; embed shape, color,
+  hint footer.
+- Guard: admin pass via Administrator perm / owner bypass / global
+  role / per-command role; admin reject via no-perm / no-member /
+  DM; user pass with guildOnly; user `requireSelf` allow + deny.
+
+## Activity logging service (DAM-22)
+
+DAM-22 is the centralised facade over `activity_logs` writes. The
+underlying event capture (presence transitions, idle timeouts, app
+launches) was already implemented in DAM-4/7/12 — this story adds:
+
+- Typed methods that codify the AC's named event classes.
+- Three storage optimizations on top of plain writes.
+- A general escape hatch for the long tail of audit event types.
+
+### Architecture
+
+```
+src/services/activityLoggingService.js   # the service + singleton
+src/database/models/ActivityLog.js       # TTL index + pruneMetadata helper
+migrations/20260611000014-add-activity-log-ttl.cjs
+```
+
+The service has no Discord coupling — it's purely a Mongo-write
+optimization layer. Other services consume it via the singleton
+(`getActivityLoggingService()`), and tests instantiate their own
+`ActivityLoggingService({ ... })` with injected models / clocks.
+
+### Typed methods (AC tasks 1-4)
+
+```js
+const svc = getActivityLoggingService();
+
+await svc.logStatusTransition({
+  // task 1
+  discordUserId,
+  guildId,
+  previousStatus: 'online',
+  currentStatus: 'idle',
+  monitoringLevel: 'medium', // for sampling gate
+});
+
+await svc.logIdleTimeout({
+  // task 2
+  discordUserId,
+  guildId,
+  timeoutMs,
+  idleSince,
+  idleForMs,
+});
+
+await svc.logAppLaunch({
+  // task 3
+  discordUserId,
+  guildId,
+  applicationKey,
+  applicationId,
+  applicationName,
+  applicationType,
+  sessionId,
+});
+
+await svc.logOffline({
+  discordUserId,
+  guildId, // task 4
+  previousStatus: 'idle',
+}); // (a typed alias of logStatusTransition w/ currentStatus='offline')
+```
+
+For event types not covered by typed methods (member join, DM
+reminder sent, alert sent, etc.), use the general escape hatch:
+
+```js
+await svc.logEvent({
+  activityType: 'dm_reminder_sent',
+  discordUserId, guildId,
+  metadata: { reminderCount: 1, ... },
+});
+```
+
+`logEventBatch(events)` issues a single `insertMany` for callers
+that already have a batch ready.
+
+### Storage optimizations (AC task 5)
+
+**1. TTL retention.** A `timestamp_ttl` index on `ActivityLog.timestamp`
+auto-deletes rows older than `ACTIVITY_LOG_RETENTION_DAYS` (default
+90). Migration 14 creates the index with the right `expireAfterSeconds`;
+`applyRetentionPolicy()` issues a `collMod` at boot to converge the
+value with the current env config — admins can re-tune retention
+without dropping the index manually.
+
+**2. Write batching.** When `ACTIVITY_LOG_BATCHING_ENABLED=true`,
+writes are buffered in memory and flushed via `insertMany` on a
+timer (`ACTIVITY_LOG_FLUSH_INTERVAL_MS`) or when the buffer hits
+`ACTIVITY_LOG_BATCH_SIZE`. Tradeoff: lower throughput cost (one
+`insertMany` vs N `create()`) for a small window where buffered
+rows are unpersisted; the bot drains the buffer in `dispose()`
+on graceful shutdown.
+
+The flush method coordinates with in-flight auto-flushes via the
+internal `_pendingFlush` promise so callers (and tests) can
+deterministically `await flush()` even when an auto-flush is
+already running.
+
+**3. Per-level sampling.** When `ACTIVITY_LOG_SAMPLING_ENABLED=true`,
+the service drops a fraction (`ACTIVITY_LOG_SAMPLING_DROP_RATIO`) of
+`presence_update` rows for users with `monitoringLevel='low'`. Other
+event types are NEVER sampled — they're too low-volume and too
+important. Disabled by default to preserve full audit fidelity.
+
+**4. Metadata pruning.** Every write strips `null` / `undefined` /
+empty-string keys from the metadata object before persistence
+(`pruneMetadata` is the underlying helper). Reduces BSON storage
+on a high-cardinality collection without hiding any signal — falsy
+values like `0` and `false` are preserved.
+
+### Migration to the service
+
+Existing call sites (~13 across the codebase) continue to work
+unchanged — they write to `ActivityLog.create()` directly. For new
+code, prefer the service. The presence-tracker idle-timeout audit
+row is the proof-of-concept call site already migrated:
+
+```215:243:src/services/presenceTracker.js
+      // DAM-22: prefer the typed `activityLoggingService.logIdleTimeout`
+      // path (with TTL retention, pruning, optional batching). Fall
+      // back to a direct `activityLogModel.create` when the service
+      // is explicitly disabled (test mode) or not supplied. The
+      // behaviour seen by Mongo is identical either way; the service
+      // is the recommended path for new code.
+      if (isFirstFire) {
+        const auditWritePromise =
+          activityLoggingService === null
+            ? activityLogModel.create({
+```
+
+The handler accepts `activityLoggingService` via injection, with
+three modes:
+
+- **`undefined`** (default in production): use the singleton at runtime.
+- **explicit service**: tests inject a service with mocked options.
+- **`null`**: legacy mode — direct `ActivityLog.create()` exactly as
+  before DAM-22.
+
+### Testing
+
+`scripts/test-activity-logging.js` covers the surface in seven
+sections (67 assertions):
+
+- `pruneMetadata` against null/empty/falsy combinations.
+- Typed methods write the right type + metadata + content.
+- Metadata pruning at write time.
+- Sampling: drops for low-level, preserves medium/high, never
+  drops non-`presence_update` types.
+- Batching: buffered until flush OR threshold, drained on dispose,
+  mixed types in one batch.
+- `logEventBatch` bulk path with bad-shape filtering.
+- `applyRetentionPolicy` issues `collMod` and the resulting
+  `expireAfterSeconds` reflects the requested days.
+- `init` / `dispose` lifecycle including timer creation and
+  graceful drain.
 
 ## Bot lifecycle
 

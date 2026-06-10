@@ -17,6 +17,16 @@ import {
 import { resetNotificationServiceSingleton } from './notifications/index.js';
 import { resetSnoozeServiceSingleton } from './services/snoozeService.js';
 import { resetGuildSettingsServiceSingleton } from './services/guildSettingsService.js';
+import {
+  getActivityLoggingService,
+  resetActivityLoggingServiceSingleton,
+} from './services/activityLoggingService.js';
+import { resetActivityHistoryServiceSingleton } from './services/activityHistoryService.js';
+import { resetActivityReportsServiceSingleton } from './services/activityReportsService.js';
+import {
+  getReportScheduler,
+  resetReportSchedulerSingleton,
+} from './services/reportScheduler.js';
 
 function isFatalLoginError(error) {
   if (error instanceof StartupValidationError) return true;
@@ -67,6 +77,27 @@ function installShutdownHandlers(client) {
       resetNotificationServiceSingleton();
       resetSnoozeServiceSingleton();
       resetGuildSettingsServiceSingleton();
+      // DAM-24: stop scheduled report timers BEFORE Mongo
+      // disconnects — a half-fired schedule would otherwise crash
+      // mid-aggregation. The scheduler is a background utility, no
+      // drain needed.
+      try {
+        resetReportSchedulerSingleton();
+      } catch (err) {
+        logger.error('Error stopping report scheduler on shutdown', err);
+      }
+      resetActivityHistoryServiceSingleton();
+      resetActivityReportsServiceSingleton();
+      // DAM-22: drain the activity-logging buffer before tearing
+      // down Mongo. dispose() returns when the buffered rows have
+      // landed (or failed); we await synchronously so SIGTERM doesn't
+      // race the buffered writes.
+      try {
+        await getActivityLoggingService().dispose();
+      } catch (err) {
+        logger.error('Error draining activity-logging buffer on shutdown', err);
+      }
+      resetActivityLoggingServiceSingleton();
     } catch (error) {
       logger.error('Error disposing presence/reminder/snooze services', error);
     }
@@ -93,6 +124,17 @@ async function main() {
 
   await connectDatabase();
   await runStartupValidation();
+
+  // DAM-22: boot the activity-logging service AFTER Mongo connects.
+  // init() applies the TTL retention via collMod (no-op if the value
+  // is already correct) and starts the periodic flush timer when
+  // batching is enabled. Failures are warned, not thrown — the bot
+  // can still serve requests with retention disabled.
+  try {
+    await getActivityLoggingService().init();
+  } catch (err) {
+    logger.warn('Activity logging service init failed; continuing.', err);
+  }
 
   const intents = [GatewayIntentBits.Guilds];
   const needsGuildMembers = config.presence.enabled || config.members.enabled;
@@ -143,6 +185,20 @@ async function main() {
   }
 
   await loginWithRetry(client);
+
+  // DAM-24: report scheduler boots AFTER login so the client has
+  // active gateway state and can fetch channels. When no schedules
+  // are configured, `start()` is a no-op (returns { started: 0 }).
+  // Failures during boot are warned, not thrown — a misconfigured
+  // schedule should not block bot operation.
+  try {
+    const result = getReportScheduler().start(client);
+    if (result.started > 0) {
+      logger.info(`Report scheduler started ${result.started} schedule(s).`);
+    }
+  } catch (err) {
+    logger.warn('Report scheduler failed to start; reports disabled.', err);
+  }
 }
 
 main().catch(async (error) => {

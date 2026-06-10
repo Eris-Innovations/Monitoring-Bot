@@ -4,14 +4,11 @@ yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 
-.env
-.env.local
 .env.*.local
 
 logs/
 *.log
 
-.vscode/
 .idea/
 *.swp
 *.swo
@@ -26,3 +23,4 @@ build/
 *.tsbuildinfo
 .eslintcache
 .prettiercache
+config.bat

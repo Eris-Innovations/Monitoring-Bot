@@ -20,12 +20,14 @@
 
 import { PermissionFlagsBits, SlashCommandBuilder } from 'discord.js';
 import { config } from '../config/index.js';
-import { ActivityLog, UserMonitoring } from '../database/models/index.js';
+import { UserMonitoring } from '../database/models/index.js';
 import { getSnoozeService } from '../services/snoozeService.js';
+import { getActivityHistoryService, describeFilter } from '../services/activityHistoryService.js';
 import {
   formatDurationHuman,
   getOrCreateMonitoring,
   parseDurationMs,
+  parseSinceUntilWindow,
   replyEmbed,
   toRelativeTimestamp,
   toShortTimestamp,
@@ -205,30 +207,74 @@ async function handleSnooze(interaction) {
 
 async function handleHistory(interaction) {
   const type = interaction.options.getString('type', false);
-  const limit = Math.max(1, Math.min(25, interaction.options.getInteger('limit', false) ?? 10));
-  const query = { discordUserId: interaction.user.id, guildId: interaction.guildId };
-  if (type) query.activityType = type;
-  const rows = await ActivityLog.find(query).sort({ timestamp: -1 }).limit(limit).lean();
-  if (rows.length === 0) {
+  const limitOpt = interaction.options.getInteger('limit', false);
+  const page = Math.max(1, interaction.options.getInteger('page', false) ?? 1);
+  const sinceRaw = interaction.options.getString('since', false);
+  const untilRaw = interaction.options.getString('until', false);
+
+  // DAM-23: parse window first so we can surface errors with friendly text.
+  const window = parseSinceUntilWindow({ since: sinceRaw, until: untilRaw });
+  if (window.error) {
     await replyEmbed(interaction, {
-      level: 'info',
-      title: 'No history',
-      description: type
-        ? `No \`${type}\` activity logged for your account.`
-        : 'No activity logged for your account yet.',
+      level: 'error',
+      title: 'Invalid date filter',
+      description: window.error,
     });
     return;
   }
-  const lines = rows.map((r) => {
+
+  const result = await getActivityHistoryService().query({
+    guildId: interaction.guildId,
+    discordUserId: interaction.user.id,
+    type,
+    since: window.since,
+    until: window.until,
+    page,
+    pageSize: limitOpt ?? undefined,
+  });
+
+  if (result.rows.length === 0) {
+    await replyEmbed(interaction, {
+      level: 'info',
+      title: 'No history',
+      description:
+        result.total === 0
+          ? type
+            ? `No \`${type}\` activity logged for your account in window.`
+            : 'No activity logged for your account in window.'
+          : `Page ${page} is past the end (only ${result.totalPages} page${
+              result.totalPages === 1 ? '' : 's'
+            } available).`,
+      footer: describeFilter({
+        page: result.page,
+        totalPages: result.totalPages,
+        type,
+        since: window.since,
+        until: window.until,
+      }),
+    });
+    return;
+  }
+
+  const lines = result.rows.map((r) => {
     const when = r.timestamp ? toRelativeTimestamp(new Date(r.timestamp)) : '—';
     const content = (r.content ?? '').slice(0, 80);
     return `${when} · **${r.activityType}** · ${content || '_no content_'}`;
   });
+  const navHint = result.hasNextPage
+    ? `\n_Use \`page:${result.page + 1}\` for the next page._`
+    : '';
   await replyEmbed(interaction, {
     level: 'info',
-    title: `Your last ${rows.length} log${rows.length === 1 ? '' : 's'}`,
-    description: lines.join('\n'),
-    footer: type ? `Filter: type=${type}` : undefined,
+    title: `Your activity — ${result.total} event${result.total === 1 ? '' : 's'} (page ${result.page}/${result.totalPages})`,
+    description: lines.join('\n') + navHint,
+    footer: describeFilter({
+      page: result.page,
+      totalPages: result.totalPages,
+      type,
+      since: window.since,
+      until: window.until,
+    }),
   });
 }
 
@@ -274,12 +320,36 @@ const data = new SlashCommandBuilder()
   .addSubcommand((sc) =>
     sc
       .setName('history')
-      .setDescription('Show your recent activity logs.')
+      .setDescription('Show your recent activity logs (paginated, date-filterable).')
       .addStringOption((o) =>
         o.setName('type').setDescription('Filter by activity type.').setRequired(false),
       )
       .addIntegerOption((o) =>
-        o.setName('limit').setDescription('1-25 rows (default 10).').setRequired(false),
+        o
+          .setName('limit')
+          .setDescription('Page size, 1-25 (default 10).')
+          .setRequired(false)
+          .setMinValue(1)
+          .setMaxValue(25),
+      )
+      .addIntegerOption((o) =>
+        o
+          .setName('page')
+          .setDescription('1-indexed page number (default 1).')
+          .setRequired(false)
+          .setMinValue(1),
+      )
+      .addStringOption((o) =>
+        o
+          .setName('since')
+          .setDescription('Earliest timestamp: ISO date or duration (e.g. 24h, 7d).')
+          .setRequired(false),
+      )
+      .addStringOption((o) =>
+        o
+          .setName('until')
+          .setDescription('Latest timestamp: ISO date or duration (e.g. 1h).')
+          .setRequired(false),
       ),
   );
 

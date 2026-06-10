@@ -29,11 +29,7 @@
 
 import { ChannelType } from 'discord.js';
 import { connectDatabase, disconnectDatabase, mongoose } from '../src/database/index.js';
-import {
-  ActivityLog,
-  GuildSettings,
-  UserMonitoring,
-} from '../src/database/models/index.js';
+import { ActivityLog, GuildSettings, UserMonitoring } from '../src/database/models/index.js';
 import monitorCommand from '../src/commands/monitor.js';
 import { resetGuildSettingsServiceSingleton } from '../src/services/guildSettingsService.js';
 import { logger } from '../src/utils/logger.js';
@@ -73,7 +69,7 @@ function makeFakeInteraction({
   const replies = [];
   const followUps = [];
   let replied = false;
-  let deferred = false;
+  const deferred = false;
   return {
     user: { id: invokerId, username: 'admin', globalName: 'Admin' },
     guildId,
@@ -423,10 +419,7 @@ async function testSetmessage() {
   });
   await monitorCommand.execute(i2);
   gs = await GuildSettings.findOne({ guildId: GUILD }).lean();
-  check(
-    'setmessage clear unset the field',
-    !gs?.templates?.appLaunch?.channelTitle,
-  );
+  check('setmessage clear unset the field', !gs?.templates?.appLaunch?.channelTitle);
 
   // Invalid field for type.
   const i3 = makeFakeInteraction({

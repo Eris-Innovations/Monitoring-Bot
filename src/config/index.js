@@ -105,6 +105,34 @@ function parseAppFilterMode(value, fallback) {
   return VALID_APP_FILTER_MODES.has(normalized) ? normalized : fallback;
 }
 
+/**
+ * DAM-24: parse REPORT_SCHEDULES_JSON. Returns an array on success,
+ * empty array on missing/invalid input. We DO NOT throw — a malformed
+ * env value should not block bot startup; the scheduler logs the
+ * problem at boot. Schedules themselves are further validated by
+ * `reportScheduler.normaliseSchedule()` so this layer only verifies
+ * the outer shape (must be a JSON array).
+ */
+function parseSchedules(value) {
+  if (!value) return [];
+  try {
+    const parsed = JSON.parse(value);
+    if (!Array.isArray(parsed)) {
+      // Log via stderr — `logger` isn't loaded yet at config-init time.
+      // eslint-disable-next-line no-console
+      console.warn(
+        '[config] REPORT_SCHEDULES_JSON must be a JSON array; ignoring (got ' + typeof parsed + ')',
+      );
+      return [];
+    }
+    return parsed;
+  } catch (err) {
+    // eslint-disable-next-line no-console
+    console.warn(`[config] REPORT_SCHEDULES_JSON parse failed: ${err?.message}; ignoring.`);
+    return [];
+  }
+}
+
 function loadConfig() {
   const missing = REQUIRED_VARS.filter((key) => !process.env[key]);
   if (missing.length > 0) {
@@ -390,6 +418,77 @@ function loadConfig() {
       // If true, guildMemberRemove deletes the record + associated logs.
       // Default false: keep audit history, just set isInGuild=false + leftAt.
       hardDeleteOnLeave: parseBool(process.env.MEMBER_HARD_DELETE_ON_LEAVE, false),
+    },
+    // DAM-22: activity logging service. Centralized config for the
+    // optimization layer that sits on top of raw ActivityLog writes.
+    activityLogging: {
+      // TTL retention. Mongo's TTL monitor sweeps every ~60s, so
+      // expired docs are usually gone within a minute of `timestamp +
+      // retentionDays`. Set to 0 to DISABLE retention entirely (the
+      // migration creates the index with expireAfterSeconds=0 which
+      // makes Mongo not expire — different from "no index"; the
+      // service has a small helper to drop the index in that case).
+      retentionDays: parseInt10(process.env.ACTIVITY_LOG_RETENTION_DAYS, 90),
+      // Per-write batching. When false, every typed call goes
+      // straight to `ActivityLog.create()` (same as today). When
+      // true, writes are buffered in memory and flushed on timer or
+      // when the buffer hits `maxBatchSize`. Tradeoff: lower
+      // throughput cost (single insertMany vs many individual
+      // creates) for a small window where in-memory rows are
+      // unpersisted; we drain the buffer on graceful shutdown.
+      batchingEnabled: parseBool(process.env.ACTIVITY_LOG_BATCHING_ENABLED, false),
+      // Buffer flush triggers — whichever fires first wins.
+      // `maxBatchSize` is a hard cap to bound memory; we never
+      // accumulate more than this before flushing.
+      maxBatchSize: parseInt10(process.env.ACTIVITY_LOG_BATCH_SIZE, 100),
+      flushIntervalMs: parseInt10(process.env.ACTIVITY_LOG_FLUSH_INTERVAL_MS, 5_000),
+      // Sampling: drop high-volume `presence_update` rows for
+      // monitoringLevel='low' users. Other event types (idle, app
+      // launch, alerts) are NEVER sampled — they're too rare and
+      // too important. Sampling is opt-in because operators may
+      // want full audit fidelity.
+      samplingEnabled: parseBool(process.env.ACTIVITY_LOG_SAMPLING_ENABLED, false),
+      // When samplingEnabled, drop this fraction of presence_update
+      // rows for low-level users. 0=keep all, 1=drop all. Default
+      // 0.75 keeps 1 in 4 transitions as a reasonable signal.
+      samplingDropRatio: (() => {
+        const raw = parseFloat(process.env.ACTIVITY_LOG_SAMPLING_DROP_RATIO);
+        if (!Number.isFinite(raw) || raw < 0 || raw > 1) return 0.75;
+        return raw;
+      })(),
+    },
+    // DAM-23: User Activity History — defaults for paginated queries
+    // routed through ActivityHistoryService. The service hard-caps
+    // page size at 100 internally; these env knobs only narrow the
+    // default and the operator-facing maximum surfaced by slash
+    // commands. Operators rarely need to raise these — the embed
+    // footprint is the practical UX limit, not the query throughput.
+    activityHistory: {
+      defaultPageSize: Math.max(1, parseInt10(process.env.HISTORY_DEFAULT_PAGE_SIZE, 10)),
+      maxPageSize: Math.max(1, parseInt10(process.env.HISTORY_MAX_PAGE_SIZE, 25)),
+    },
+    // DAM-24: Activity Reports — scheduled report definitions.
+    //
+    // Operators provide a JSON array via REPORT_SCHEDULES_JSON. Each
+    // entry shape (validated at boot by reportScheduler.normaliseSchedule):
+    //
+    //   {
+    //     "name": "daily-server",        // unique identifier
+    //     "scope": "server" | "user",    // report type
+    //     "guildId": "...",              // required
+    //     "channelId": "...",            // where to post
+    //     "discordUserId": "...",        // required for scope=user
+    //     "intervalMs": 86400000,        // how often to fire
+    //     "windowMs": 86400000,          // report window (defaults to intervalMs)
+    //     "format": "csv" | "json" | "embed",
+    //     "enabled": true
+    //   }
+    //
+    // A malformed JSON value disables ALL schedules (we can't trust
+    // the rest of it) and logs a warning at boot. Operators get a
+    // chance to fix the env without deploying code.
+    reports: {
+      schedules: parseSchedules(process.env.REPORT_SCHEDULES_JSON),
     },
     // DAM-21: permission policy for admin/user command suites.
     permissions: {

@@ -143,7 +143,10 @@ async function testStatus() {
   await activityCommand.execute(i2);
   e = firstEmbed(i2);
   check('status title = "Your monitoring status"', e?.title === 'Your monitoring status');
-  check('status shows current status', e.fields.find((f) => f.name === 'Current status')?.value === 'online');
+  check(
+    'status shows current status',
+    e.fields.find((f) => f.name === 'Current status')?.value === 'online',
+  );
   check(
     'status shows idle timeout 30m',
     e.fields.find((f) => f.name === 'Idle timeout')?.value === '30m',
@@ -213,7 +216,10 @@ async function testHistory() {
   await activityCommand.execute(i);
   const e = firstEmbed(i);
   check('history title shows 2 logs', /Your last 2 logs/i.test(e?.title ?? ''));
-  check('history description includes presence_update', e?.description?.includes('presence_update'));
+  check(
+    'history description includes presence_update',
+    e?.description?.includes('presence_update'),
+  );
   check('history description includes idle_timeout', e?.description?.includes('idle_timeout'));
 
   // Filter by type.

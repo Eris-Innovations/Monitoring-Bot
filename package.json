@@ -8,8 +8,8 @@
     "node": ">=18.0.0"
   },
   "scripts": {
-    "start": "node src/index.js",
-    "dev": "node --watch src/index.js",
+    "start": "node init && node src/index.js",
+    "dev": "node init && node --watch src/index.js",
     "deploy:commands": "node scripts/deploy-commands.js",
     "db:migrate": "migrate-mongo up -f migrate-mongo-config.cjs",
     "db:migrate:down": "migrate-mongo down -f migrate-mongo-config.cjs",

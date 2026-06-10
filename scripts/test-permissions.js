@@ -187,7 +187,6 @@ function testErrors() {
 
   let threw = false;
   try {
-    // eslint-disable-next-line no-new
     new PermissionDeniedError('not-a-real-reason');
   } catch (err) {
     threw = err.message.includes('unknown reason');
@@ -244,7 +243,11 @@ async function expectThrow(label, fn, expectedReason) {
     check(label, false, `expected PermissionDeniedError, got ${caught?.name}`);
     return;
   }
-  check(label, caught.reason === expectedReason, `expected ${expectedReason}, got ${caught.reason}`);
+  check(
+    label,
+    caught.reason === expectedReason,
+    `expected ${expectedReason}, got ${caught.reason}`,
+  );
 }
 
 async function expectPass(label, fn) {
@@ -346,11 +349,9 @@ async function testGuard() {
   await expectThrow(
     'admin: DM invocation → NO_GUILD',
     () =>
-      runPermissionGuard(
-        adminCmd,
-        makeInteraction({ inGuild: false, member: null }),
-        { allowedRoleIds: [] },
-      ),
+      runPermissionGuard(adminCmd, makeInteraction({ inGuild: false, member: null }), {
+        allowedRoleIds: [],
+      }),
     PERMISSION_REASONS.NO_GUILD,
   );
   // No member resolved → NO_MEMBER
@@ -401,7 +402,8 @@ async function testGuard() {
   );
   await expectThrow(
     'user: DM invocation → NO_GUILD',
-    () => runPermissionGuard({ permission: { level: 'user' } }, makeInteraction({ inGuild: false })),
+    () =>
+      runPermissionGuard({ permission: { level: 'user' } }, makeInteraction({ inGuild: false })),
     PERMISSION_REASONS.NO_GUILD,
   );
 

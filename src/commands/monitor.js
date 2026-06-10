@@ -25,20 +25,22 @@
  * would over-fragment the surface for the modest readability gain.
  */
 
-import { ChannelType, PermissionFlagsBits, SlashCommandBuilder } from 'discord.js';
+import { ChannelType, EmbedBuilder, PermissionFlagsBits, SlashCommandBuilder } from 'discord.js';
 import { config } from '../config/index.js';
 import {
-  ActivityLog,
   APP_LAUNCH_TEMPLATE_FIELDS,
   PRESENCE_STATUS_TEMPLATE_FIELDS,
   UserMonitoring,
 } from '../database/models/index.js';
 import { getGuildSettingsService } from '../services/guildSettingsService.js';
 import { getSnoozeService } from '../services/snoozeService.js';
+import { getActivityHistoryService, describeFilter } from '../services/activityHistoryService.js';
+import { getActivityReportsService } from '../services/activityReportsService.js';
 import {
   formatDurationHuman,
   getOrCreateMonitoring,
   parseDurationMs,
+  parseSinceUntilWindow,
   replyEmbed,
   toRelativeTimestamp,
   toShortTimestamp,
@@ -426,86 +428,204 @@ async function handleSetmessage(interaction) {
 async function handleLogs(interaction) {
   const user = interaction.options.getUser('user', true);
   const type = interaction.options.getString('type', false);
-  const limit = Math.max(1, Math.min(25, interaction.options.getInteger('limit', false) ?? 10));
+  const limitOpt = interaction.options.getInteger('limit', false);
+  const page = Math.max(1, interaction.options.getInteger('page', false) ?? 1);
+  const sinceRaw = interaction.options.getString('since', false);
+  const untilRaw = interaction.options.getString('until', false);
 
-  const query = { discordUserId: user.id, guildId: interaction.guildId };
-  if (type) query.activityType = type;
-  const rows = await ActivityLog.find(query).sort({ timestamp: -1 }).limit(limit).lean();
-
-  if (rows.length === 0) {
+  // DAM-23: parse since/until first so we can fail fast with a clean
+  // error message before hitting Mongo.
+  const window = parseSinceUntilWindow({ since: sinceRaw, until: untilRaw });
+  if (window.error) {
     await replyEmbed(interaction, {
-      level: 'info',
-      title: `${user.username}: no logs`,
-      description: type
-        ? `No \`${type}\` activity logged for this user.`
-        : 'No activity logged for this user.',
+      level: 'error',
+      title: 'Invalid date filter',
+      description: window.error,
     });
     return;
   }
 
-  const lines = rows.map((r) => {
+  const result = await getActivityHistoryService().query({
+    guildId: interaction.guildId,
+    discordUserId: user.id,
+    type,
+    since: window.since,
+    until: window.until,
+    page,
+    pageSize: limitOpt ?? undefined,
+  });
+
+  if (result.rows.length === 0) {
+    await replyEmbed(interaction, {
+      level: 'info',
+      title: `${user.username}: no logs`,
+      description:
+        result.total === 0
+          ? type
+            ? `No \`${type}\` activity logged for this user in window.`
+            : 'No activity logged for this user in window.'
+          : `Page ${page} is past the end (only ${result.totalPages} page${
+              result.totalPages === 1 ? '' : 's'
+            } available).`,
+      footer: describeFilter({
+        page: result.page,
+        totalPages: result.totalPages,
+        type,
+        since: window.since,
+        until: window.until,
+      }),
+    });
+    return;
+  }
+
+  const lines = result.rows.map((r) => {
     const when = r.timestamp ? toRelativeTimestamp(new Date(r.timestamp)) : '—';
     const content = (r.content ?? '').slice(0, 80);
     return `${when} · **${r.activityType}** · ${content || '_no content_'}`;
   });
+  const navHint = result.hasNextPage
+    ? `\n_Use \`page:${result.page + 1}\` for the next page._`
+    : '';
   await replyEmbed(interaction, {
     level: 'info',
-    title: `${user.username} — last ${rows.length} log${rows.length === 1 ? '' : 's'}`,
-    description: lines.join('\n'),
-    footer: type ? `Filter: type=${type}` : undefined,
+    title: `${user.username} — ${result.total} log${result.total === 1 ? '' : 's'} (page ${result.page}/${result.totalPages})`,
+    description: lines.join('\n') + navHint,
+    footer: describeFilter({
+      page: result.page,
+      totalPages: result.totalPages,
+      type,
+      since: window.since,
+      until: window.until,
+    }),
   });
 }
 
+/**
+ * DAM-24: `/monitor report` now supports:
+ *
+ *   scope:   server (default) | user
+ *   user:    required when scope=user
+ *   period:  relative duration ("24h", "7d") OR explicit since/until
+ *   since/until: ISO date or relative duration (`24h`, `7d`)
+ *   format:  embed (default) | csv | json
+ *
+ * When `format` is csv/json, we generate the report and attach it
+ * as a file alongside a short embed summary. Embed mode renders
+ * inline (no file).
+ *
+ * Period vs since/until: when both are provided, since/until win.
+ * The `period` option remains for the common "last N" shortcut.
+ */
 async function handleReport(interaction) {
-  const periodRaw = interaction.options.getString('period', false) ?? '24h';
-  const periodMs = parseDurationMs(periodRaw);
-  if (!periodMs || periodMs < 60_000 || periodMs > 30 * 86_400_000) {
+  const scope = (interaction.options.getString('scope', false) ?? 'server').toLowerCase();
+  if (!['server', 'user'].includes(scope)) {
     await replyEmbed(interaction, {
       level: 'error',
-      title: 'Invalid period',
-      description: 'Period must be between `1m` and `30d`. Try `24h`, `7d`, `1h`.',
+      title: 'Invalid scope',
+      description: 'Scope must be `server` or `user`.',
     });
     return;
   }
-  const since = new Date(Date.now() - periodMs);
-  const guildId = interaction.guildId;
+  const user = interaction.options.getUser('user', false);
+  if (scope === 'user' && !user) {
+    await replyEmbed(interaction, {
+      level: 'error',
+      title: '`user:` is required for scope=user',
+      description: 'Pass the `user` option, or set `scope:server` for a guild-wide report.',
+    });
+    return;
+  }
+  const format = (interaction.options.getString('format', false) ?? 'embed').toLowerCase();
+  if (!['embed', 'csv', 'json'].includes(format)) {
+    await replyEmbed(interaction, {
+      level: 'error',
+      title: 'Invalid format',
+      description: 'Format must be `embed`, `csv`, or `json`.',
+    });
+    return;
+  }
 
-  // Aggregate by activity type — single query, server-side group.
-  const counts = await ActivityLog.aggregate([
-    { $match: { guildId, timestamp: { $gte: since } } },
-    { $group: { _id: '$activityType', n: { $sum: 1 } } },
-    { $sort: { n: -1 } },
-  ]);
-  const topUsers = await ActivityLog.aggregate([
-    { $match: { guildId, timestamp: { $gte: since } } },
-    { $group: { _id: '$discordUserId', n: { $sum: 1 } } },
-    { $sort: { n: -1 } },
-    { $limit: 5 },
-  ]);
-  const totalEvents = counts.reduce((acc, c) => acc + c.n, 0);
+  // Resolve the time window. since/until override `period` when set.
+  const sinceRaw = interaction.options.getString('since', false);
+  const untilRaw = interaction.options.getString('until', false);
+  let since = null;
+  let until = null;
+  if (sinceRaw || untilRaw) {
+    const w = parseSinceUntilWindow({ since: sinceRaw, until: untilRaw });
+    if (w.error) {
+      await replyEmbed(interaction, {
+        level: 'error',
+        title: 'Invalid date filter',
+        description: w.error,
+      });
+      return;
+    }
+    since = w.since;
+    until = w.until;
+  } else {
+    const periodRaw = interaction.options.getString('period', false) ?? '24h';
+    const periodMs = parseDurationMs(periodRaw);
+    if (!periodMs || periodMs < 60_000 || periodMs > 30 * 86_400_000) {
+      await replyEmbed(interaction, {
+        level: 'error',
+        title: 'Invalid period',
+        description: 'Period must be between `1m` and `30d`. Try `24h`, `7d`, `1h`.',
+      });
+      return;
+    }
+    since = new Date(Date.now() - periodMs);
+  }
+
+  const reports = getActivityReportsService();
+  const report =
+    scope === 'user'
+      ? await reports.buildUserReport({
+          discordUserId: user.id,
+          guildId: interaction.guildId,
+          since,
+          until,
+        })
+      : await reports.buildServerReport({
+          guildId: interaction.guildId,
+          since,
+          until,
+        });
+
+  const title =
+    scope === 'user' ? `Report — ${user.username}` : 'Server activity report';
+  const windowText =
+    `${since ? toShortTimestamp(since) : '—'} → ${until ? toShortTimestamp(until) : 'now'}`;
+  const summary =
+    report.total === 0
+      ? '_No activity in this window._'
+      : `${report.total} event${report.total === 1 ? '' : 's'} · window ${windowText}`;
+
+  // For file-format requests, the embed acts as a header and the
+  // attachment carries the data. Slash command replies cap at 25MB
+  // attachments which is well above anything this report will produce.
+  if (format !== 'embed') {
+    const att = reports.createReportAttachment(report, { format });
+    const headerEmbed = new EmbedBuilder()
+      .setColor(0x5865f2)
+      .setTitle(`${title} (export)`)
+      .setDescription(summary);
+    await interaction.reply({
+      embeds: [headerEmbed],
+      files: [att],
+      ephemeral: true,
+    });
+    return;
+  }
+
   await replyEmbed(interaction, {
     level: 'info',
-    title: `Activity report — last ${formatDurationHuman(periodMs)}`,
-    description:
-      totalEvents === 0
-        ? '_No activity in this period._'
-        : `${totalEvents} event${totalEvents === 1 ? '' : 's'} across ${counts.length} type${counts.length === 1 ? '' : 's'}.`,
-    fields: [
-      {
-        name: 'By type',
-        value: counts.length
-          ? counts
-              .slice(0, 12)
-              .map((c) => `\`${c._id}\` — ${c.n}`)
-              .join('\n')
-          : '—',
-      },
-      {
-        name: 'Top users',
-        value: topUsers.length ? topUsers.map((u) => `<@${u._id}> — ${u.n}`).join('\n') : '—',
-      },
-    ],
-    footer: `Since ${toShortTimestamp(since) ?? since.toISOString()}`,
+    title,
+    description: summary,
+    fields: reports.toEmbedFields(report),
+    footer:
+      scope === 'user'
+        ? `User: <@${user.id}> · ${report.monitoringEnabled === false ? 'monitoring OFF' : 'monitoring ON'}`
+        : `Top ${report.topUsers.length} user${report.topUsers.length === 1 ? '' : 's'} shown.`,
   });
 }
 
@@ -709,24 +829,87 @@ const data = new SlashCommandBuilder()
   .addSubcommand((sc) =>
     sc
       .setName('logs')
-      .setDescription('Show recent activity logs for a user.')
+      .setDescription('Show recent activity logs for a user (paginated, date-filterable).')
       .addUserOption((o) => o.setName('user').setDescription('Target user.').setRequired(true))
       .addStringOption((o) =>
         o.setName('type').setDescription('Filter by activity type.').setRequired(false),
       )
       .addIntegerOption((o) =>
-        o.setName('limit').setDescription('1-25 rows (default 10).').setRequired(false),
+        o
+          .setName('limit')
+          .setDescription('Page size, 1-25 (default 10).')
+          .setRequired(false)
+          .setMinValue(1)
+          .setMaxValue(25),
+      )
+      .addIntegerOption((o) =>
+        o
+          .setName('page')
+          .setDescription('1-indexed page number (default 1).')
+          .setRequired(false)
+          .setMinValue(1),
+      )
+      .addStringOption((o) =>
+        o
+          .setName('since')
+          .setDescription('Earliest timestamp: ISO date or duration (e.g. 24h, 7d).')
+          .setRequired(false),
+      )
+      .addStringOption((o) =>
+        o
+          .setName('until')
+          .setDescription('Latest timestamp: ISO date or duration (e.g. 1h).')
+          .setRequired(false),
       ),
   )
   .addSubcommand((sc) =>
     sc
       .setName('report')
-      .setDescription('Aggregate activity report for the last <period>.')
+      .setDescription('Activity report (server or per-user, embed or CSV/JSON file).')
+      .addStringOption((o) =>
+        o
+          .setName('scope')
+          .setDescription('Server-wide or single-user report.')
+          .setRequired(false)
+          .addChoices(
+            { name: 'server', value: 'server' },
+            { name: 'user', value: 'user' },
+          ),
+      )
+      .addUserOption((o) =>
+        o
+          .setName('user')
+          .setDescription('Required when scope=user.')
+          .setRequired(false),
+      )
       .addStringOption((o) =>
         o
           .setName('period')
-          .setDescription('Lookback window, e.g. 24h, 7d. Defaults to 24h.')
+          .setDescription('Lookback window when since/until are not set, e.g. 24h.')
           .setRequired(false),
+      )
+      .addStringOption((o) =>
+        o
+          .setName('since')
+          .setDescription('Window start: ISO date or duration (overrides period).')
+          .setRequired(false),
+      )
+      .addStringOption((o) =>
+        o
+          .setName('until')
+          .setDescription('Window end: ISO date or duration (defaults to now).')
+          .setRequired(false),
+      )
+      .addStringOption((o) =>
+        o
+          .setName('format')
+          .setDescription('Output format. csv/json attach a file.')
+          .setRequired(false)
+          .addChoices(
+            { name: 'embed', value: 'embed' },
+            { name: 'csv', value: 'csv' },
+            { name: 'json', value: 'json' },
+          ),
       ),
   )
   .addSubcommand((sc) =>
