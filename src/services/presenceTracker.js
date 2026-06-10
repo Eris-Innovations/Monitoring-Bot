@@ -1,6 +1,7 @@
 import { config } from '../config/index.js';
 import { logger } from '../utils/logger.js';
 import { ActivityLog, PresenceLog, UserMonitoring } from '../database/models/index.js';
+import { ActivityTracker } from './activityTracker.js';
 import { IdleTimerManager } from './idleTimerManager.js';
 import { getReminderService } from './reminderService.js';
 import { ReminderSessionTracker } from './reminderSessionTracker.js';
@@ -35,6 +36,27 @@ export function snapshotClientStatus(clientStatus) {
 export function activeClients(clientStatus) {
   const snap = snapshotClientStatus(clientStatus);
   return Object.keys(snap);
+}
+
+/**
+ * DAM-11: extracts user/guild/bot info from a presence update WITHOUT
+ * requiring a status change. `buildTransition` short-circuits when status is
+ * unchanged, so we'd miss activity-only changes (e.g. user starts a game
+ * without changing online → online). This helper is the entry point that's
+ * called every time presenceUpdate fires.
+ */
+export function extractPresenceContext({ newPresence }) {
+  const userId = newPresence?.userId ?? newPresence?.user?.id ?? null;
+  const guildId = newPresence?.guild?.id ?? newPresence?.guildId ?? null;
+  if (!userId || !guildId) return null;
+  const user = newPresence?.user ?? newPresence?.member?.user ?? null;
+  return {
+    discordUserId: userId,
+    guildId,
+    username: user?.username ?? null,
+    isBot: Boolean(user?.bot),
+    timestamp: new Date(),
+  };
 }
 
 export function buildTransition({ oldPresence, newPresence }) {
@@ -313,8 +335,10 @@ export class PresenceTracker {
     options = config.presence,
     idleTimerOptions = config.idleTimer,
     reminderOptions = config.reminders,
+    activityOptions = config.activity,
     idleTimerManager,
     reminderSessionTracker,
+    activityTracker,
     onIdleTimeout,
     log = logger,
   } = {}) {
@@ -325,6 +349,18 @@ export class PresenceTracker {
     this.reminderOptions = reminderOptions;
     this.logger = log;
     this.monitoredCache = new Map();
+
+    // DAM-11: rich-presence activity diff. The tracker has its own bot filter
+    // + per-type enable flags so we delegate to it independently of the
+    // status-transition path.
+    this.activityTracker =
+      activityTracker ??
+      new ActivityTracker({
+        userMonitoringModel,
+        activityLogModel,
+        options: activityOptions,
+        log,
+      });
 
     // DAM-9: per-user reminder session tracker. Owns reminderCount / maxReached
     // / inFlight state; lifecycle is driven by applyIdleTimer().
@@ -446,25 +482,46 @@ export class PresenceTracker {
   async handle(oldPresence, newPresence) {
     if (!this.options.enabled) return null;
 
-    const transition = buildTransition({ oldPresence, newPresence });
-    if (!transition) return null;
-    if (transition.isBot && !this.options.includeBots) return null;
+    // DAM-11: extract user/guild info even when status is unchanged — we
+    // still want to run the activity diff for activity-only updates (e.g.
+    // user starts a game without flipping online/idle).
+    const ctx = extractPresenceContext({ oldPresence, newPresence });
+    if (!ctx) return null;
 
-    const monitoringRecord = await this.getMonitoringRecord(
-      transition.discordUserId,
-      transition.guildId,
-    );
+    const monitoringRecord = await this.getMonitoringRecord(ctx.discordUserId, ctx.guildId);
     if (!monitoringRecord) return null;
 
-    const result = await this.recordTransition(transition);
-    this.applyIdleTimer(transition, monitoringRecord);
+    // ── Status transition branch (DAM-4/5/7/8/9) ───────────────────────
+    const transition = buildTransition({ oldPresence, newPresence });
+    let result = null;
+    if (transition && (!transition.isBot || this.options.includeBots)) {
+      result = await this.recordTransition(transition);
+      this.applyIdleTimer(transition, monitoringRecord);
 
-    const clients = activeClients(transition.clientStatus);
-    const clientSuffix = clients.length ? ` [${clients.join(', ')}]` : '';
-    this.logger.info(
-      `Presence: user=${transition.discordUserId} guild=${transition.guildId} ` +
-        `${transition.previousStatus ?? 'unknown'} -> ${transition.currentStatus}${clientSuffix}`,
-    );
+      const clients = activeClients(transition.clientStatus);
+      const clientSuffix = clients.length ? ` [${clients.join(', ')}]` : '';
+      this.logger.info(
+        `Presence: user=${transition.discordUserId} guild=${transition.guildId} ` +
+          `${transition.previousStatus ?? 'unknown'} -> ${transition.currentStatus}${clientSuffix}`,
+      );
+    }
+
+    // ── Activity diff branch (DAM-11) ──────────────────────────────────
+    // Runs every time presenceUpdate fires — activity changes are NOT gated
+    // on a concurrent status change. The tracker enforces its own bot +
+    // per-type filters.
+    try {
+      await this.activityTracker.handle({
+        discordUserId: ctx.discordUserId,
+        guildId: ctx.guildId,
+        isBot: ctx.isBot,
+        oldPresence,
+        newPresence,
+        timestamp: ctx.timestamp,
+      });
+    } catch (error) {
+      this.logger.error('activity-tracker: handle() threw', error);
+    }
 
     return result;
   }

@@ -85,7 +85,8 @@ Monitoring-Bot/
 │   │   ├── reminderService.js          # DM reminder sender + failure logging
 │   │   ├── reminderTemplates.js        # Templates + placeholder rendering
 │   │   ├── reminderSessionTracker.js   # Per-user reminder session state (DAM-9)
-│   │   └── snoozeService.js            # Reminder snooze state + react-to-snooze (DAM-10)
+│   │   ├── snoozeService.js            # Reminder snooze state + react-to-snooze (DAM-10)
+│   │   └── activityTracker.js          # Rich-presence activity detection (DAM-11)
 │   ├── startup/
 │   │   └── validate.js            # Startup validation checks
 │   ├── utils/
@@ -582,6 +583,119 @@ react → snooze flow (happy path, wrong reactor, unknown message, disabled
 config), the `ReminderService` snooze gate (skip + audit row + react not
 added), and the full cooldown integration where a user snoozes mid-session
 and the next fire is smart-rescheduled to the snooze expiry.
+
+## Rich-presence activity detection (DAM-11)
+
+Discord users can broadcast what they're doing right now via the **activity**
+array on their presence: a game they're playing, a Spotify track they're
+listening to, a stream they're hosting, a movie they're watching, or a
+tournament they're competing in. DAM-11 detects all five of these activity
+types and emits start/end events.
+
+### The five activity types
+
+| Discord `ActivityType` | Canonical name | Example                                        |
+| ---------------------- | -------------- | ---------------------------------------------- |
+| `Playing` (0)          | `playing`      | "Playing **League of Legends**"                |
+| `Streaming` (1)        | `streaming`    | "Streaming **Just Chatting** on twitch.tv/...” |
+| `Listening` (2)        | `listening`    | "Listening to **Spotify**"                     |
+| `Watching` (3)         | `watching`     | "Watching **Netflix**"                         |
+| `Competing` (5)        | `competing`    | "Competing in **Chess Tournament**"            |
+
+`ActivityType.Custom` (4) is Discord's "custom status" text rather than a true
+activity — it's accepted but OFF by default; opt in via `ACTIVITY_TRACK_CUSTOM`.
+
+### Architecture
+
+`src/services/activityTracker.js` is the workhorse. It's a thin wrapper over
+pure helpers:
+
+| Helper                 | Role                                                                                   |
+| ---------------------- | -------------------------------------------------------------------------------------- |
+| `classifyActivityType` | Maps Discord's numeric enum → canonical lowercase string. Returns `null` for unknown.  |
+| `makeActivityKey`      | Stable identity: `app:<applicationId>` (preferred) or `type:name` fallback             |
+| `summarizeActivity`    | Truncates user-controlled fields, normalizes timestamps, returns compact storage shape |
+| `diffActivities`       | Pure diff: returns `{ started, ended, current }` for a single presence transition      |
+
+`PresenceTracker.handle()` calls `extractPresenceContext()` first (which works
+regardless of whether status changed), runs the status branch (DAM-4/5/7/8/9)
+**if** status changed, and **always** delegates to `ActivityTracker.handle()`
+afterwards — so an activity-only change (e.g. user starts a game without
+flipping online → idle) is still detected.
+
+### Storage
+
+**`users_monitoring`**:
+
+| Field                   | Type                                | Notes                                                       |
+| ----------------------- | ----------------------------------- | ----------------------------------------------------------- |
+| `currentActivities[]`   | array of compact activity summaries | Live snapshot. Updated on every diff                        |
+| `activityCounts.<type>` | number                              | Lifetime `$inc` of `activity_started` events per type       |
+| `lastActivityStartedAt` | Date                                | Wall-clock of the most recent start                         |
+| `lastActivityEndedAt`   | Date                                | Wall-clock of the most recent end                           |
+| `lastActivityType`      | string                              | Last activity type that started (`playing` / `streaming` …) |
+| `lastActivityName`      | string                              | Denormalized for fast list queries                          |
+
+**`activity_logs`** (new types):
+
+| Activity type      | metadata fields                                                                                 |
+| ------------------ | ----------------------------------------------------------------------------------------------- |
+| `activity_started` | `activityKind`, `key`, `name`, `applicationId`, `details`, `state`, `url`, `startedAt`          |
+| `activity_ended`   | All of the above **plus** `endedAt` and `durationMs` (computed from the activity's `startedAt`) |
+
+### Diff semantics
+
+`diffActivities(oldActivities, newActivities)` returns three lists:
+
+- `started` — activities whose key appears in new but not old → emits `activity_started`
+- `ended` — activities whose key appears in old but not new → emits `activity_ended`
+- `current` — snapshot of post-transition activities (for the
+  `users_monitoring.currentActivities` write)
+
+**Mid-activity updates** (same key, changed details/state, e.g. a Spotify
+track advancing) are deliberately NOT surfaced as discrete events — they'd
+thrash the DB. Consumers can sample `currentActivities` to see live state.
+
+### Configuration knobs
+
+| Env                          | Default | Purpose                                                                |
+| ---------------------------- | ------- | ---------------------------------------------------------------------- |
+| `ACTIVITY_TRACKING_ENABLED`  | `true`  | Master switch                                                          |
+| `ACTIVITY_TRACK_PLAYING`     | `true`  | Detect games                                                           |
+| `ACTIVITY_TRACK_STREAMING`   | `true`  | Detect Twitch/YouTube streams                                          |
+| `ACTIVITY_TRACK_LISTENING`   | `true`  | Detect Spotify / Apple Music                                           |
+| `ACTIVITY_TRACK_WATCHING`    | `true`  | Detect Netflix / video apps                                            |
+| `ACTIVITY_TRACK_COMPETING`   | `true`  | Detect tournament / competition apps                                   |
+| `ACTIVITY_TRACK_CUSTOM`      | `false` | Discord "custom status" text — off by default                          |
+| `ACTIVITY_INCLUDE_BOTS`      | `false` | Track activities on bot users (independent of `PRESENCE_INCLUDE_BOTS`) |
+| `ACTIVITY_MAX_STRING_LENGTH` | `256`   | Cap on `name`/`details`/`state`/`url` length                           |
+| `ACTIVITY_MAX_CONCURRENT`    | `10`    | Soft cap on `currentActivities[]` entries                              |
+
+Per-type toggles ride independently — disabling LISTENING never affects
+PLAYING detection.
+
+### Filter ordering
+
+For each presence event:
+
+1. **`config.activity.enabled`** master switch
+2. **Bot filter** — `isBot && !includeBots` short-circuits
+3. **`monitoringEnabled`** — same per-user filter as the status branch
+4. **`config.activity.trackXxx`** — per-type drop after diffing (so disabled
+   types don't bloat counters)
+
+Tracking is a pure side-channel: failures inside `ActivityTracker.handle()`
+are caught in `PresenceTracker.handle()` and logged, so they never crash the
+status / idle-timer / reminder flow.
+
+Run `node scripts/test-activity-tracker.js` for a 79-assertion suite covering
+the pure helpers (classify / key / summarize / diff with all edge cases),
+service against MongoDB (start single, add concurrent, end one, the
+five-types AC sweep with one assertion per type), filter behavior (CUSTOM
+ignored, per-type disable, bot include/exclude, tracker disabled), and the
+crucial PresenceTracker integration — including the regression that an
+**activity-only change with no status change** is properly propagated to
+`activity_logs`.
 
 ## Bot lifecycle
 

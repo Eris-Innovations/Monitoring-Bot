@@ -4,6 +4,7 @@ const { Schema } = mongoose;
 
 export const MONITORING_LEVELS = ['low', 'medium', 'high'];
 export const PRESENCE_STATUSES = ['online', 'idle', 'dnd', 'offline'];
+export const RICH_ACTIVITY_TYPES = ['playing', 'streaming', 'listening', 'watching', 'competing'];
 
 const statusCountsSchema = new Schema(
   {
@@ -11,6 +12,37 @@ const statusCountsSchema = new Schema(
     idle: { type: Number, default: 0, min: 0 },
     dnd: { type: Number, default: 0, min: 0 },
     offline: { type: Number, default: 0, min: 0 },
+  },
+  { _id: false },
+);
+
+// DAM-11: lifetime per-type counters of `activity_started` events.
+const activityCountsSchema = new Schema(
+  {
+    playing: { type: Number, default: 0, min: 0 },
+    streaming: { type: Number, default: 0, min: 0 },
+    listening: { type: Number, default: 0, min: 0 },
+    watching: { type: Number, default: 0, min: 0 },
+    competing: { type: Number, default: 0, min: 0 },
+  },
+  { _id: false },
+);
+
+// DAM-11: a single in-flight rich-presence activity. We store a COMPACT
+// summary (no images / parties / timestamps blob) so the array stays small
+// even for users with many concurrent activities. The full payload is in
+// `activity_logs` if anyone needs it.
+const currentActivitySchema = new Schema(
+  {
+    type: { type: String, enum: RICH_ACTIVITY_TYPES, required: true },
+    key: { type: String, required: true },
+    name: { type: String, default: null },
+    applicationId: { type: String, default: null },
+    details: { type: String, default: null },
+    state: { type: String, default: null },
+    url: { type: String, default: null },
+    startedAt: { type: Date, default: null },
+    seenAt: { type: Date, required: true },
   },
   { _id: false },
 );
@@ -102,6 +134,18 @@ const userMonitoringSchema = new Schema(
     snoozeReason: { type: String, default: null, maxlength: 64 },
     lastSnoozeDurationMs: { type: Number, default: null, min: 0 },
     snoozeCount: { type: Number, default: 0, min: 0 },
+
+    // ── Rich-presence activity tracking (DAM-11) ─────────────────────────
+    // What the user is doing right now. Updated on every presence diff,
+    // pruned by removing entries that disappeared from `newPresence.activities`.
+    // Bounded in practice by Discord (a single user typically has 1-3 active
+    // activities) but soft-capped via config.activity.maxConcurrent.
+    currentActivities: { type: [currentActivitySchema], default: () => [] },
+    activityCounts: { type: activityCountsSchema, default: () => ({}) },
+    lastActivityStartedAt: { type: Date, default: null },
+    lastActivityEndedAt: { type: Date, default: null },
+    lastActivityType: { type: String, enum: [...RICH_ACTIVITY_TYPES, null], default: null },
+    lastActivityName: { type: String, default: null, maxlength: 256 },
   },
   {
     timestamps: true,
@@ -116,6 +160,8 @@ userMonitoringSchema.index({ guildId: 1, lastSeenAt: -1 });
 userMonitoringSchema.index({ guildId: 1, isInGuild: 1 });
 userMonitoringSchema.index({ guildId: 1, joinedAt: -1 });
 userMonitoringSchema.index({ discordUserId: 1, snoozedUntil: 1 });
+userMonitoringSchema.index({ guildId: 1, lastActivityStartedAt: -1 });
+userMonitoringSchema.index({ guildId: 1, 'currentActivities.type': 1 });
 
 export const UserMonitoring =
   mongoose.models.UserMonitoring || mongoose.model('UserMonitoring', userMonitoringSchema);

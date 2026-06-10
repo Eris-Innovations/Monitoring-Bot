@@ -26,6 +26,8 @@ export const ACTIVITY_TYPES = [
   'dm_reminder_failed',
   'dm_reminder_snoozed',
   'reminder_snoozed',
+  'activity_started',
+  'activity_ended',
 ];
 
 const activityLogSchema = new Schema(

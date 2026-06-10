@@ -85,6 +85,30 @@ function loadConfig() {
       // Ceiling — anything above is clamped down. Defaults to 24h.
       maxTimeoutMs: parseInt10(process.env.IDLE_TIMER_MAX_MS, 24 * 60 * 60 * 1000),
     },
+    activity: {
+      // DAM-11: rich-presence activity tracking. Master switch.
+      enabled: parseBool(process.env.ACTIVITY_TRACKING_ENABLED, true),
+      // Per-type toggles. All on by default per AC. CUSTOM (= Discord's
+      // "Custom Status" text) is OFF by default because it's not really an
+      // "activity" in the application sense.
+      trackPlaying: parseBool(process.env.ACTIVITY_TRACK_PLAYING, true),
+      trackStreaming: parseBool(process.env.ACTIVITY_TRACK_STREAMING, true),
+      trackListening: parseBool(process.env.ACTIVITY_TRACK_LISTENING, true),
+      trackWatching: parseBool(process.env.ACTIVITY_TRACK_WATCHING, true),
+      trackCompeting: parseBool(process.env.ACTIVITY_TRACK_COMPETING, true),
+      trackCustom: parseBool(process.env.ACTIVITY_TRACK_CUSTOM, false),
+      // Bots typically don't have rich presence anyway, but keep the door
+      // open. Defaults to false to mirror the presence filter.
+      includeBots: parseBool(process.env.ACTIVITY_INCLUDE_BOTS, false),
+      // Safety cap on any user-controlled string we persist (activity.name,
+      // details, state, applicationId). Discord enforces ~128 server-side
+      // but no harm in defending again.
+      maxStringLength: Math.max(16, parseInt10(process.env.ACTIVITY_MAX_STRING_LENGTH, 256)),
+      // Soft cap on `currentActivities[]` length. Discord users typically
+      // have 1-3 concurrent activities; cap defends against pathological
+      // payloads.
+      maxConcurrent: Math.max(1, parseInt10(process.env.ACTIVITY_MAX_CONCURRENT, 10)),
+    },
     members: {
       enabled: parseBool(process.env.MEMBER_TRACKING_ENABLED, true),
       autoRegisterOnJoin: parseBool(process.env.AUTO_REGISTER_NEW_MEMBERS, true),
