@@ -90,7 +90,9 @@ Monitoring-Bot/
 │   │   ├── appSessionTracker.js        # Application launch / session tracking (DAM-12)
 │   │   ├── applicationFilter.js        # Allowlist / blocklist / game-only filter (DAM-13)
 │   │   ├── alertService.js             # App launch alerts: channel + DM delivery (DAM-14)
-│   │   └── alertTemplates.js           # Templates + buildLaunchVars for app alerts (DAM-14)
+│   │   ├── alertTemplates.js           # Templates + buildLaunchVars for app alerts (DAM-14)
+│   │   ├── presenceAlertService.js     # Presence status alerts: channel + DM delivery (DAM-16)
+│   │   └── presenceAlertTemplates.js   # Templates + buildStatusVars for presence alerts (DAM-16)
 │   ├── notifications/                  # DAM-15: unified notification framework
 │   │   ├── notificationService.js      # Orchestrator: type + adapter registries, dispatch
 │   │   ├── retry.js                    # deliverWithRetry: exp-backoff + jitter + Retry-After
@@ -99,7 +101,8 @@ Monitoring-Bot/
 │   │   │   ├── dmAdapter.js
 │   │   │   └── channelAdapter.js
 │   │   ├── types/
-│   │   │   └── appLaunch.js
+│   │   │   ├── appLaunch.js
+│   │   │   └── presenceStatus.js       # DAM-16
 │   │   └── index.js                    # Singleton + default registrations
 │   ├── startup/
 │   │   └── validate.js            # Startup validation checks
@@ -1065,32 +1068,32 @@ under `src/notifications/`.
 
 ### Responsibilities
 
-| Layer | Owns | Does NOT own |
-|---|---|---|
-| Calling service (`alertService`, future types) | gating decisions (master switch, dedup, prefs, opt-outs, `*_skipped` audit rows) | sending, classifying errors, retry |
-| `NotificationService.dispatch` | adapter selection, parallel send, audit row writing for attempted deliveries | preferences, dedup, channel resolution |
-| Adapter (`dm`, `channel`) | calling Discord (`send()`), surface-shape validation (`canDeliver`) | retry decisions, audit |
-| `deliverWithRetry` + `classifyError` | exponential backoff with jitter, Retry-After honoring, single retry policy | Discord-specific knowledge (lives in the adapter) |
-| `activity_logs` | audit trail — sent/failed/skipped rows with full metadata | runtime decisions (read-only after the fact) |
+| Layer                                          | Owns                                                                             | Does NOT own                                      |
+| ---------------------------------------------- | -------------------------------------------------------------------------------- | ------------------------------------------------- |
+| Calling service (`alertService`, future types) | gating decisions (master switch, dedup, prefs, opt-outs, `*_skipped` audit rows) | sending, classifying errors, retry                |
+| `NotificationService.dispatch`                 | adapter selection, parallel send, audit row writing for attempted deliveries     | preferences, dedup, channel resolution            |
+| Adapter (`dm`, `channel`)                      | calling Discord (`send()`), surface-shape validation (`canDeliver`)              | retry decisions, audit                            |
+| `deliverWithRetry` + `classifyError`           | exponential backoff with jitter, Retry-After honoring, single retry policy       | Discord-specific knowledge (lives in the adapter) |
+| `activity_logs`                                | audit trail — sent/failed/skipped rows with full metadata                        | runtime decisions (read-only after the fact)      |
 
 ### Retry policy
 
 Every dispatch is wrapped in `deliverWithRetry`. Retry behaviour is
 purely a function of `classifyError(err).category`:
 
-| Discord / HTTP / Network signal | category | retryable | reason slug |
-|---|---|---|---|
-| Code 50007 (DM closed) | permanent | no | `dm-blocked` |
-| Code 20026 (cannot DM bot) | permanent | no | `cannot-dm-bot` |
-| Code 10003 (unknown channel) | permanent | no | `unknown-channel` |
-| Code 10013 (unknown user) | permanent | no | `unknown-user` |
-| Code 50001 / 50013 (missing access / perms) | permanent | no | `missing-access` / `missing-permissions` |
-| Code 50035 (invalid form body) | permanent | no | `invalid-form-body` |
-| HTTP 4xx (other than 408/425/429) | permanent | no | `http-4xx` |
-| **HTTP 429 (rate limit)** | transient | **yes** | `rate-limit` (honors `Retry-After`) |
-| HTTP 500 / 502 / 503 / 504 / 408 / 425 | transient | yes | `http-{status}` |
-| ECONNRESET / ETIMEDOUT / ENOTFOUND / EAI_AGAIN / EPIPE / UND_ERR_* | transient | yes | `network:{code}` |
-| Anything unrecognized | unknown | no | `unclassified` |
+| Discord / HTTP / Network signal                                     | category  | retryable | reason slug                              |
+| ------------------------------------------------------------------- | --------- | --------- | ---------------------------------------- |
+| Code 50007 (DM closed)                                              | permanent | no        | `dm-blocked`                             |
+| Code 20026 (cannot DM bot)                                          | permanent | no        | `cannot-dm-bot`                          |
+| Code 10003 (unknown channel)                                        | permanent | no        | `unknown-channel`                        |
+| Code 10013 (unknown user)                                           | permanent | no        | `unknown-user`                           |
+| Code 50001 / 50013 (missing access / perms)                         | permanent | no        | `missing-access` / `missing-permissions` |
+| Code 50035 (invalid form body)                                      | permanent | no        | `invalid-form-body`                      |
+| HTTP 4xx (other than 408/425/429)                                   | permanent | no        | `http-4xx`                               |
+| **HTTP 429 (rate limit)**                                           | transient | **yes**   | `rate-limit` (honors `Retry-After`)      |
+| HTTP 500 / 502 / 503 / 504 / 408 / 425                              | transient | yes       | `http-{status}`                          |
+| ECONNRESET / ETIMEDOUT / ENOTFOUND / EAI*AGAIN / EPIPE / UND_ERR*\* | transient | yes       | `network:{code}`                         |
+| Anything unrecognized                                               | unknown   | no        | `unclassified`                           |
 
 Backoff:
 
@@ -1116,19 +1119,19 @@ NOTIFICATION_RETRY_JITTER_PCT=0.2        # ±20%
 Each attempted delivery writes one row to `activity_logs` with the
 type's configured `auditTypes.sent` / `auditTypes.failed`:
 
-| metadata field | written when | value |
-|---|---|---|
-| `surface` | always | `'dm'` / `'channel'` / future adapter name |
-| `attempts` | always | how many delivery attempts were made (1..maxAttempts) |
-| `retried` | always | `attempts > 1` |
-| `title` / `body` / `footer` | always | extracted from the EmbedBuilder for grep-ability |
-| `messageId` / `channelId` | on success | Discord message + channel ids |
-| `errorCode` / `httpStatus` / `networkCode` | on failure | from classifyError |
-| `reason` | on failure | classification reason slug (see table above) |
-| `unreachable` | on failure | true iff the user is permanently unreachable |
-| `attemptHistory` | always | `[{attempt, ok, reason, delayBeforeMs}, …]` for forensics |
-| `sessionId` / other correlation fields | always | propagated from `dispatch({ correlation })` |
-| type-specific extras | always | from `type.buildAuditMetadata(payload)` |
+| metadata field                             | written when | value                                                     |
+| ------------------------------------------ | ------------ | --------------------------------------------------------- |
+| `surface`                                  | always       | `'dm'` / `'channel'` / future adapter name                |
+| `attempts`                                 | always       | how many delivery attempts were made (1..maxAttempts)     |
+| `retried`                                  | always       | `attempts > 1`                                            |
+| `title` / `body` / `footer`                | always       | extracted from the EmbedBuilder for grep-ability          |
+| `messageId` / `channelId`                  | on success   | Discord message + channel ids                             |
+| `errorCode` / `httpStatus` / `networkCode` | on failure   | from classifyError                                        |
+| `reason`                                   | on failure   | classification reason slug (see table above)              |
+| `unreachable`                              | on failure   | true iff the user is permanently unreachable              |
+| `attemptHistory`                           | always       | `[{attempt, ok, reason, delayBeforeMs}, …]` for forensics |
+| `sessionId` / other correlation fields     | always       | propagated from `dispatch({ correlation })`               |
+| type-specific extras                       | always       | from `type.buildAuditMetadata(payload)`                   |
 
 Service-level decisions (dedup-window suppression, muted apps, opt-out)
 still write their own `*_skipped` rows from the calling service —
@@ -1181,9 +1184,15 @@ type — the framework handles all of that.
    export const webhookAdapter = Object.freeze({
      name: 'webhook',
      category: 'public',
-     canDeliver(target) { /* … */ },
-     async deliver(target, message) { /* throws on failure */ },
-     describe(target) { return `webhook:${target?.id}`; },
+     canDeliver(target) {
+       /* … */
+     },
+     async deliver(target, message) {
+       /* throws on failure */
+     },
+     describe(target) {
+       return `webhook:${target?.id}`;
+     },
    });
    ```
 2. Register it in `src/notifications/index.js`:
@@ -1199,7 +1208,7 @@ type — the framework handles all of that.
 `reminderService.sendIdleReminder` does a lot of work that's specific
 to idle reminders — snooze gating, session-counter increments, per-DM
 react-emoji wiring. None of that belongs in a generic dispatcher.
-DAM-15 instead extracts only the *delivery* part (the `user.send()`
+DAM-15 instead extracts only the _delivery_ part (the `user.send()`
 call) into `deliverWithRetry`, which immediately buys reminders the
 same transient-error retries that alerts get, with zero impact on the
 reminder-specific logic above it. A future story could re-shape
@@ -1231,6 +1240,146 @@ Covers:
 
 Plus all 10 pre-DAM-15 test suites still pass without modification
 (867 total assertions across all suites).
+
+## Presence status alerts (DAM-16)
+
+Channel + DM notifications for **presence status transitions**. The first
+real consumer of the DAM-15 notification framework beyond app launches —
+adding it was a single new `notification type` registration plus a thin
+service for the gating decisions.
+
+### What gets announced
+
+Four target statuses, four template pairs (channel + DM):
+
+| Transition target | Default | Use case |
+|---|---|---|
+| `online`  (return) | **on** | "Back online" — high-signal "X just arrived" |
+| `offline` | **on** | "Now offline" — "X just left" |
+| `idle`    | off | Activity alert — "X went AFK" |
+| `dnd`     | off | Activity alert — "X switched to do-not-disturb" |
+
+Each variant has color-coded embeds (green / grey / amber / red) so
+observers scanning the channel can read state changes at a glance.
+
+### Delivery cascade
+
+```
+PresenceTracker.recordTransition(transition)
+  │  (DAM-4/5: fan out 3 parallel writes — presence_logs,
+  │   users_monitoring, activity_logs)
+  ▼
+presenceAlertService.notifyStatusChange(transition)   ← fire-and-forget
+  │
+  ├─ 1. Master switch off                              → silent
+  ├─ 2. Invalid input / no client                      → silent
+  ├─ 3. Target status not in enabled set               → silent
+  ├─ 4. Subject is a bot, includeBots=false            → silent
+  ├─ 5. Within dedup window for (user, target)         → presence_alert_skipped
+  ├─ 6. Both surfaces opted out by user prefs          → presence_alert_skipped
+  ├─ 7. User muted this target in mutedTransitions     → presence_alert_skipped
+  ├─ 8. Resolve user/guild via Discord client          → presence_alert_failed on fail
+  ├─ 9. Channel surface enabled but no channel found   → presence_alert_failed (reason=no-channel)
+  └─ 10. notificationService.dispatch({type: 'presence_status'})
+                │
+                ├─ channel adapter → channel.send() (with DAM-15 retry)
+                └─ dm adapter      → user.send()    (with DAM-15 retry)
+                │
+                └─ presence_alert_sent / _failed per surface
+```
+
+### Per-user preferences
+
+Stored on `users_monitoring.notificationPreferences.presenceAlerts`:
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `channelEnabled` | bool | `true` | Suppress channel announcements about ME |
+| `dmEnabled` | bool | `false` | Send me a self-confirmation DM on my own status changes |
+| `mutedTransitions` | `string[]` | `[]` | Target statuses I never want alerts for (e.g. `['idle']`) |
+
+The same shape AlertService (DAM-14) introduced — single mental model
+for per-user notification controls across all alert types.
+
+### Configuration knobs
+
+```env
+PRESENCE_ALERTS_ENABLED=false             # master switch
+PRESENCE_ALERTS_CHANNEL_ENABLED=true      # channel surface global
+PRESENCE_ALERTS_CHANNEL_ID=                # required when surface is on
+PRESENCE_ALERTS_DM_DEFAULT=false           # opt-in default for newly registered users
+PRESENCE_ALERTS_NOTIFY_ONLINE=true         # online return alerts
+PRESENCE_ALERTS_NOTIFY_OFFLINE=true        # offline alerts
+PRESENCE_ALERTS_NOTIFY_IDLE=false          # activity alert: idle
+PRESENCE_ALERTS_NOTIFY_DND=false           # activity alert: dnd
+PRESENCE_ALERTS_TRANSITIONS=               # explicit list overrides the 4 toggles
+PRESENCE_ALERTS_DEDUP_WINDOW_MS=30000      # flap protection (per user × target status)
+PRESENCE_ALERTS_INCLUDE_BOTS=false
+```
+
+### Audit trail
+
+| activity_logs row | when |
+|---|---|
+| `presence_alert_sent`    | Delivery succeeded for a surface |
+| `presence_alert_failed`  | Delivery failed (50007, missing channel, transient exhausted, …) |
+| `presence_alert_skipped` | Service-level suppression (dedup, opt-out, muted) — never attempted |
+
+All metadata fields are uniform with DAM-14 / DAM-15:
+
+- `surface` (`channel` | `dm`)
+- `previousStatus` / `currentStatus` (from `buildAuditMetadata`)
+- `awayDurationMs` / `sessionDurationMs` (computed time-away/session-length)
+- `attempts` / `retried` / `attemptHistory` (from DAM-15 retry)
+- `errorCode` / `httpStatus` / `unreachable` / `reason` (on failure)
+- Free `correlation` propagation — any tracing ID passed to `dispatch`
+  lands here
+
+### Edge cases handled
+
+- **Flapping connections**: a network blip that causes
+  offline→online within 2 seconds gets ONE alert per direction within
+  the dedup window. The window is `(user, target-status)`-keyed so
+  legitimate distinct transitions still alert.
+- **Bot restarts**: status transitions from the existing PresenceTracker
+  pipeline only fire when `buildTransition()` returns a non-null
+  status diff — `presenceUpdate` events that only carry activity/client
+  changes never reach this service.
+- **Missing channel** (deleted, unreachable, not text-sendable): the
+  channel surface writes its own `presence_alert_failed` row with
+  `reason: 'no-channel'` / `'channel-not-sendable'`, and the DM surface
+  proceeds independently.
+- **DM closed (50007)**: classified as permanent by DAM-15's
+  `classifyError`, so we fail on the first attempt rather than retrying.
+  Channel surface unaffected.
+- **No-prefs users**: a `users_monitoring` row with no
+  `notificationPreferences` subdoc falls back to defaults (channel ON,
+  DM OFF, no mutes) — the migration also backfills this for users
+  that pre-date DAM-16.
+- **Service before client attached**: returns `{ sent: false, reason: 'no-client' }`
+  silently. Avoids spurious failure rows during the brief startup
+  window before `setPresenceAlertClient(client)` runs.
+
+### Tests
+
+```
+node scripts/test-presence-alerts.js   # 142 assertions
+```
+
+Covers:
+
+- **Pure**: `renderTemplate`, `getTemplate` (with env overrides),
+  `templateKeyFor`, `formatAwayDuration` for every unit boundary,
+  `formatRelativeTimestamp`, `isTransitionEnabled` (toggles + explicit
+  list override), `isTransitionMuted` (case-insensitive),
+  `resolveEffectivePreferences` (every combination of global × user),
+  `buildStatusVars` (online/offline/missing-monitoring paths)
+- **Service**: dedup unit test, online-return both surfaces, offline
+  channel-only, idle/dnd opt-in, muted-transition skip, opt-out skip,
+  bot-target skip, global-disabled, missing channel, DM blocked (50007)
+- **Integration**: full `PresenceTracker.recordTransition` →
+  `presenceAlertService.notifyStatusChange` → DAM-15 dispatch → audit
+  rows, plus the explicit `alertService=null` opt-out path
 
 ## Bot lifecycle
 

@@ -4,6 +4,7 @@ import { channelAdapter } from './adapters/channelAdapter.js';
 import { dmAdapter } from './adapters/dmAdapter.js';
 import { NotificationService } from './notificationService.js';
 import { appLaunchType } from './types/appLaunch.js';
+import { presenceStatusType } from './types/presenceStatus.js';
 
 /**
  * DAM-15: Singleton + bootstrap for the notification framework.
@@ -51,6 +52,7 @@ function createDefaultNotificationService() {
   // `getNotificationService().registerType(appLaunchType)` on load).
   // We pre-register here to avoid relying on import-side effects.
   service.registerType(appLaunchType);
+  service.registerType(presenceStatusType);
   return service;
 }
 
@@ -61,3 +63,4 @@ export { computeBackoffMs, deliverWithRetry, DEFAULT_RETRY_OPTIONS } from './ret
 export { channelAdapter, CHANNEL_ADAPTER_NAME } from './adapters/channelAdapter.js';
 export { dmAdapter, DM_ADAPTER_NAME } from './adapters/dmAdapter.js';
 export { appLaunchType, APP_LAUNCH_TYPE_KEY } from './types/appLaunch.js';
+export { presenceStatusType, PRESENCE_STATUS_TYPE_KEY } from './types/presenceStatus.js';

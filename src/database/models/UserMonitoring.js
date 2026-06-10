@@ -62,9 +62,23 @@ const appAlertsPreferenceSchema = new Schema(
   { _id: false },
 );
 
+// DAM-16: per-user preferences for presence status alerts (online/offline/
+// idle/dnd). `mutedTransitions` is a list of TARGET statuses to suppress —
+// e.g. `['idle']` means "don't alert when I go idle, but still alert on
+// online/offline". Empty list = all globally-enabled transitions notify.
+const presenceAlertsPreferenceSchema = new Schema(
+  {
+    channelEnabled: { type: Boolean, default: true },
+    dmEnabled: { type: Boolean, default: false },
+    mutedTransitions: { type: [String], default: [] },
+  },
+  { _id: false },
+);
+
 const notificationPreferencesSchema = new Schema(
   {
     appAlerts: { type: appAlertsPreferenceSchema, default: () => ({}) },
+    presenceAlerts: { type: presenceAlertsPreferenceSchema, default: () => ({}) },
   },
   { _id: false },
 );
@@ -193,6 +207,11 @@ userMonitoringSchema.index({ guildId: 1, 'currentActivities.type': 1 });
 // DAM-14: cheap lookup for "which users have opted into channel/DM alerts"
 // when bulk-resolving preferences.
 userMonitoringSchema.index({ guildId: 1, 'notificationPreferences.appAlerts.channelEnabled': 1 });
+// DAM-16: mirror index for presence alerts.
+userMonitoringSchema.index({
+  guildId: 1,
+  'notificationPreferences.presenceAlerts.channelEnabled': 1,
+});
 
 export const UserMonitoring =
   mongoose.models.UserMonitoring || mongoose.model('UserMonitoring', userMonitoringSchema);

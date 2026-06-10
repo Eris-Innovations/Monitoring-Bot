@@ -70,6 +70,23 @@ function clampJitterPct(value, fallback) {
 
 const VALID_APP_FILTER_MODES = new Set(['all', 'game-only', 'allowlist', 'blocklist']);
 
+/**
+ * DAM-16: parse a comma-separated list of Discord status values, dropping
+ * unrecognized entries. Used by presenceAlerts.notify* and presenceAlerts
+ * mutedTransitions parsing. Returns an array of validated lowercased
+ * statuses, or `fallback` when input is empty / all-invalid.
+ */
+const VALID_STATUSES = new Set(['online', 'idle', 'dnd', 'offline']);
+function parseStatusList(value, fallback) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const statuses = String(value)
+    .toLowerCase()
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => VALID_STATUSES.has(s));
+  return statuses.length > 0 ? statuses : fallback;
+}
+
 function parseAppFilterMode(value, fallback) {
   if (value === undefined || value === null || value === '') return fallback;
   const normalized = String(value).toLowerCase().trim();
@@ -255,6 +272,49 @@ function loadConfig() {
       // Bots typically don't broadcast rich presence anyway, but keep the
       // option for completeness. Defaults to false.
       includeBots: parseBool(process.env.APP_ALERTS_INCLUDE_BOTS, false),
+    },
+    presenceAlerts: {
+      // DAM-16: channel + DM notifications on PRESENCE STATUS transitions
+      // (online return, offline, idle, dnd). Fires from
+      // PresenceTracker.recordTransition() on every persisted transition,
+      // fire-and-forget. Like DAM-14 alerts: never blocks the existing
+      // write fanout (presence_logs / users_monitoring / activity_logs).
+      //
+      // OFF by default. The notifyOnline / notifyOffline / notifyIdle /
+      // notifyDnd flags individually gate which target statuses produce
+      // alerts when the master switch is on.
+      enabled: parseBool(process.env.PRESENCE_ALERTS_ENABLED, false),
+      // Channel-level switch. Even when on, per-user
+      // notificationPreferences.presenceAlerts.channelEnabled can opt out.
+      channelEnabled: parseBool(process.env.PRESENCE_ALERTS_CHANNEL_ENABLED, true),
+      // Channel for notifications. Single channel for v1, mirroring
+      // appAlerts. Leave blank to disable channel surface entirely.
+      channelId: process.env.PRESENCE_ALERTS_CHANNEL_ID || null,
+      // Default `notificationPreferences.presenceAlerts.dmEnabled` for
+      // newly auto-registered users. Existing users keep their setting.
+      // DMs go to the SUBJECT user (the one whose status changed) as a
+      // self-confirmation — most users won't want this so default off.
+      dmDefault: parseBool(process.env.PRESENCE_ALERTS_DM_DEFAULT, false),
+      // Per-target-status toggles. Re-derived into the `enabledTransitions`
+      // set used by the gating layer. Defaults match the AC:
+      //   - online (return): on
+      //   - offline: on
+      //   - idle / dnd (activity alerts): off (noisier, opt-in)
+      notifyOnline: parseBool(process.env.PRESENCE_ALERTS_NOTIFY_ONLINE, true),
+      notifyOffline: parseBool(process.env.PRESENCE_ALERTS_NOTIFY_OFFLINE, true),
+      notifyIdle: parseBool(process.env.PRESENCE_ALERTS_NOTIFY_IDLE, false),
+      notifyDnd: parseBool(process.env.PRESENCE_ALERTS_NOTIFY_DND, false),
+      // Or set explicitly via a comma-separated list. Overrides the
+      // individual toggles above when present (empty = use toggles).
+      // Useful for ops to pin "exactly these" without flipping four flags.
+      trackTransitions: parseStatusList(process.env.PRESENCE_ALERTS_TRANSITIONS, null),
+      // Suppress repeat alerts for the same (user, target-status) inside
+      // this window. Defends against flapping (network blip → offline →
+      // online cycles in seconds). In-memory only, cleared on restart.
+      dedupWindowMs: Math.max(0, parseInt10(process.env.PRESENCE_ALERTS_DEDUP_WINDOW_MS, 30_000)),
+      // Whether to alert on bot status changes. Almost never useful —
+      // bots are usually permanently online — so default off.
+      includeBots: parseBool(process.env.PRESENCE_ALERTS_INCLUDE_BOTS, false),
     },
     appFilter: {
       // DAM-13: which applications get tracked. Applied AFTER the DAM-11

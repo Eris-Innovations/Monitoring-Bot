@@ -3,6 +3,7 @@ import { logger } from '../utils/logger.js';
 import { ActivityLog, PresenceLog, UserMonitoring } from '../database/models/index.js';
 import { ActivityTracker } from './activityTracker.js';
 import { IdleTimerManager } from './idleTimerManager.js';
+import { getPresenceAlertService } from './presenceAlertService.js';
 import { getReminderService } from './reminderService.js';
 import { ReminderSessionTracker } from './reminderSessionTracker.js';
 
@@ -339,6 +340,7 @@ export class PresenceTracker {
     idleTimerManager,
     reminderSessionTracker,
     activityTracker,
+    presenceAlertService,
     onIdleTimeout,
     log = logger,
   } = {}) {
@@ -349,6 +351,19 @@ export class PresenceTracker {
     this.reminderOptions = reminderOptions;
     this.logger = log;
     this.monitoredCache = new Map();
+
+    // DAM-16: presence status alert dispatcher. Same lazy-singleton
+    // pattern AlertService uses: `null` opts out entirely (useful for
+    // tests that want to verify recordTransition without alert
+    // side-effects), `undefined` resolves the singleton at call time
+    // so client attachment in `src/index.js` can happen after this
+    // constructor runs.
+    this.presenceAlertService =
+      presenceAlertService === null ? null : (presenceAlertService ?? null);
+    this._presenceAlertServiceResolver =
+      presenceAlertService === null
+        ? () => null
+        : () => presenceAlertService ?? getPresenceAlertService();
 
     // DAM-11: rich-presence activity diff. The tracker has its own bot filter
     // + per-type enable flags so we delegate to it independently of the
@@ -439,6 +454,26 @@ export class PresenceTracker {
     }
     if (activityResult.status === 'rejected') {
       this.logger.error('Failed to write activity_log row', activityResult.reason);
+    }
+
+    // DAM-16: fire-and-forget channel/DM alert for this transition.
+    // Runs AFTER the persistence fanout so a slow Discord API call can
+    // never delay the DB writes — and the alert service reads
+    // lastOnlineAt / lastOfflineAt from the doc we *just* updated,
+    // giving accurate {awayDuration} / {sessionDuration} placeholders.
+    //
+    // We catch any thrown error here (the service is supposed to be
+    // never-throws, but defense in depth) so a bug in alerting can't
+    // crash recordTransition's return path.
+    try {
+      const alertSvc = this._presenceAlertServiceResolver();
+      if (alertSvc) {
+        Promise.resolve(alertSvc.notifyStatusChange(transition)).catch((err) => {
+          this.logger.error('presenceAlertService.notifyStatusChange threw', err);
+        });
+      }
+    } catch (err) {
+      this.logger.error('presenceAlertService resolver threw', err);
     }
 
     return {

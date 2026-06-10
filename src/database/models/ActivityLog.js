@@ -31,6 +31,9 @@ export const ACTIVITY_TYPES = [
   'app_alert_sent',
   'app_alert_failed',
   'app_alert_skipped',
+  'presence_alert_sent',
+  'presence_alert_failed',
+  'presence_alert_skipped',
 ];
 
 const activityLogSchema = new Schema(
